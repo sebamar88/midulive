@@ -205,6 +205,7 @@ fn countdown_style(style: &CountdownStyle) -> TextStyle {
             CountdownFont::Rounded => Family::Rounded,
             CountdownFont::Serif => Family::Serif,
         },
+        name: style.font_name.clone(),
         rgb: style.rgb,
     }
 }
@@ -298,6 +299,16 @@ mod tests {
         assert_eq!(boxed.pixel_size().0, bare.pixel_size().0 + 20.0);
         let out = rasterize(&boxed).unwrap();
         assert!(px(&out, 12, 12)[3] > 100, "el fondo es translúcido y se ve");
+    }
+
+    #[test]
+    fn a_named_system_font_overrides_the_preset_and_a_missing_one_falls_back() {
+        let base = CountdownStyle { background: false, ..CountdownStyle::default() };
+        let preset = countdown_card("Empezamos", &base).unwrap().pixel_size().0;
+        let named = CountdownStyle { font_name: Some("Consolas".into()), ..base.clone() };
+        assert!((countdown_card("Empezamos", &named).unwrap().pixel_size().0 - preset).abs() > 1.0);
+        let missing = CountdownStyle { font_name: Some("No Existe 123".into()), ..base };
+        assert_eq!(countdown_card("Empezamos", &missing).unwrap().pixel_size().0, preset);
     }
 
     #[test]

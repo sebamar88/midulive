@@ -1637,13 +1637,7 @@ impl SourceEditor {
                 tr("Letra", "Font"),
                 h_flex()
                     .gap_2()
-                    .child(countdown_picker(
-                        "countdown-font",
-                        editor.clone(),
-                        CountdownFont::ALL.map(|v| (v.label(), v)).to_vec(),
-                        style.font,
-                        |c, v| c.style.font = v,
-                    ))
+                    .child(countdown_font_picker(editor.clone(), &style))
                     .child(countdown_picker(
                         "countdown-weight",
                         editor,
@@ -1692,6 +1686,72 @@ impl SourceEditor {
                 app,
             ),
         ]
+    }
+}
+
+/// Letra de la cuenta atrás: las cuatro familias de siempre y, en Windows, además las fuentes instaladas.
+fn countdown_font_picker(editor: WeakEntity<SourceEditor>, style: &crate::config::CountdownStyle) -> AnyElement {
+    #[cfg(not(windows))]
+    {
+        countdown_picker(
+            "countdown-font",
+            editor,
+            CountdownFont::ALL.map(|v| (v.label(), v)).to_vec(),
+            style.font,
+            |c, v| c.style.font = v,
+        )
+    }
+    #[cfg(windows)]
+    {
+        let current = style.font_name.clone();
+        let preset = style.font;
+        let label = current.clone().unwrap_or_else(|| preset.label().to_owned());
+        Button::new("countdown-font")
+            .outline()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for font in CountdownFont::ALL {
+                    let editor = editor.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(font.label())
+                            .checked(current.is_none() && font == preset)
+                            .on_click(move |_, window, cx| {
+                                editor
+                                    .update(cx, |this, cx| {
+                                        this.update_countdown(
+                                            |c| {
+                                                c.style.font = font;
+                                                c.style.font_name = None;
+                                            },
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .ok();
+                            }),
+                    );
+                }
+                menu = menu.separator();
+                for name in ::platform::text::system_fonts() {
+                    let (editor, picked) = (editor.clone(), name.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(current.as_deref() == Some(name.as_str()))
+                            .on_click(move |_, window, cx| {
+                                let picked = picked.clone();
+                                editor
+                                    .update(cx, |this, cx| {
+                                        this.update_countdown(move |c| c.style.font_name = Some(picked), window, cx)
+                                    })
+                                    .ok();
+                            }),
+                    );
+                }
+                menu.max_h(px(360.)).scrollable(true)
+            })
+            .into_any_element()
     }
 }
 

@@ -669,6 +669,10 @@ pub struct CountdownStyle {
     pub size: f32,
     pub rgb: u32,
     pub font: CountdownFont,
+    /// Una fuente instalada por su nombre (sólo la ofrece Windows, que lista las del sistema); manda
+    /// sobre `font`. macOS la ignora.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_name: Option<String>,
     pub weight: CountdownWeight,
     pub format: CountdownFormat,
     /// Texto delante del tiempo, p. ej. «Empezamos en ».
@@ -689,6 +693,7 @@ impl Default for CountdownStyle {
             size: 120.0,
             rgb: 0xFFFFFF,
             font: CountdownFont::default(),
+            font_name: None,
             weight: CountdownWeight::default(),
             format: CountdownFormat::default(),
             prefix: String::new(),
@@ -2430,6 +2435,21 @@ mod canvas_tests {
         assert_eq!(t.duration(), std::time::Duration::from_millis(300));
         t.kind = TransitionKind::Cut;
         assert!(t.duration().is_zero());
+    }
+}
+
+#[cfg(test)]
+mod font_name_tests {
+    use super::*;
+
+    #[test]
+    fn countdown_font_name_is_optional_in_old_configs_and_omitted_when_unset() {
+        let style: CountdownStyle = serde_json::from_str(r#"{"size": 90.0, "font": "Serif"}"#).unwrap();
+        assert_eq!((style.font, style.font_name.clone()), (CountdownFont::Serif, None));
+        assert!(!serde_json::to_string(&style).unwrap().contains("font_name"));
+        let named = CountdownStyle { font_name: Some("Consolas".into()), ..style };
+        let back: CountdownStyle = serde_json::from_str(&serde_json::to_string(&named).unwrap()).unwrap();
+        assert_eq!(back.font_name.as_deref(), Some("Consolas"));
     }
 }
 

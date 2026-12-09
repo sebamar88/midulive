@@ -40,20 +40,23 @@ pub enum Family {
     Serif,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     /// Alto de la fuente en píxeles.
     pub size: f32,
     /// Grosor, de 100 a 900 (400 normal, 700 negrita).
     pub weight: u16,
     pub family: Family,
+    /// Una fuente instalada por su nombre (ver [`system_fonts`]); manda sobre `family`. Si ya no está
+    /// instalada se usa `family`.
+    pub name: Option<String>,
     /// Color 0xRRGGBB.
     pub rgb: u32,
 }
 
 impl TextStyle {
     pub fn new(size: f32, weight: u16, rgb: u32) -> Self {
-        Self { size, weight, family: Family::Ui, rgb }
+        Self { size, weight, family: Family::Ui, name: None, rgb }
     }
 }
 
@@ -124,14 +127,63 @@ fn with_context<T>(work: impl FnOnce(&Context) -> Option<T>) -> Option<T> {
     })
 }
 
+/// Nombre (con terminador) de la familia instalada `name`, si existe.
+fn installed(ctx: &Context, name: &str) -> Option<Vec<u16>> {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: la colección es del sistema; `wide` termina en cero y vive durante las llamadas.
+    unsafe {
+        let mut collection = None;
+        ctx.dwrite.GetSystemFontCollection(&mut collection, false).ok()?;
+        let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
+        collection?.FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists).ok()?;
+        exists.as_bool().then_some(wide)
+    }
+}
+
+/// Familias instaladas, ordenadas y sin repetir, con el nombre en inglés (el mismo en todos los equipos).
+pub fn system_fonts() -> &'static [String] {
+    static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| list_system_fonts().unwrap_or_default())
+}
+
+fn list_system_fonts() -> Option<Vec<String>> {
+    // SAFETY: fábrica compartida (segura entre hilos); los búferes son locales y de tamaño medido.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let mut collection = None;
+        factory.GetSystemFontCollection(&mut collection, false).ok()?;
+        let collection = collection?;
+        let mut names = Vec::new();
+        for i in 0..collection.GetFontFamilyCount() {
+            let Ok(family) = collection.GetFontFamily(i) else { continue };
+            let Ok(localized) = family.GetFamilyNames() else { continue };
+            let (mut index, mut exists) = (0u32, windows::core::BOOL(0));
+            let _ = localized.FindLocaleName(w!("en-us"), &mut index, &mut exists);
+            if !exists.as_bool() {
+                index = 0;
+            }
+            let Ok(len) = localized.GetStringLength(index) else { continue };
+            let mut buffer = vec![0u16; len as usize + 1];
+            if localized.GetString(index, &mut buffer).is_ok() {
+                names.push(String::from_utf16_lossy(&buffer[..len as usize]));
+            }
+        }
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        Some(names)
+    }
+}
+
 fn layout(ctx: &Context, text: &str, style: &TextStyle, max_width: Option<f32>) -> Option<IDWriteTextLayout> {
     let wide: Vec<u16> = text.encode_utf16().collect();
+    let named = style.name.as_deref().and_then(|name| installed(ctx, name));
+    let family = named.as_ref().map_or_else(|| family_name(style.family), |name| PCWSTR(name.as_ptr()));
     // SAFETY: formato y disposición nuevos; `wide` vive durante la llamada.
     unsafe {
         let format = ctx
             .dwrite
             .CreateTextFormat(
-                family_name(style.family),
+                family,
                 None,
                 DWRITE_FONT_WEIGHT(i32::from(style.weight.clamp(100, 900))),
                 DWRITE_FONT_STYLE_NORMAL,
@@ -238,7 +290,7 @@ fn draw(ctx: &Context, layout: &IDWriteTextLayout, rgb: u32, width: u32, height:
 mod tests {
     use super::*;
 
-    const STYLE: TextStyle = TextStyle { size: 32.0, weight: 700, family: Family::Ui, rgb: 0xFF0000 };
+    const STYLE: TextStyle = TextStyle { size: 32.0, weight: 700, family: Family::Ui, name: None, rgb: 0xFF0000 };
 
     fn alpha_bounds(buffer: &PixelBuffer) -> (usize, usize) {
         let lock = buffer.lock_read().unwrap();
@@ -294,6 +346,26 @@ mod tests {
         let lock = image.lock_read().unwrap();
         let yellowish = lock.plane(0).unwrap().data.chunks_exact(4).filter(|p| p[3] > 200 && p[2] > 180 && p[1] > 150 && p[0] < 100).count();
         assert!(yellowish > 200, "un emoji de color es amarillo, no del color del texto: {yellowish}");
+    }
+
+    #[test]
+    fn the_system_font_list_is_sorted_unique_and_has_the_ui_font() {
+        let fonts = system_fonts();
+        assert!(fonts.len() > 10, "{}", fonts.len());
+        assert!(fonts.iter().any(|f| f == "Segoe UI"));
+        assert!(fonts.windows(2).all(|p| p[0].to_lowercase() <= p[1].to_lowercase()));
+        let mut unique = fonts.to_vec();
+        unique.dedup();
+        assert_eq!(unique.len(), fonts.len());
+    }
+
+    #[test]
+    fn a_named_font_changes_the_text_and_a_missing_one_falls_back() {
+        let plain = measure("Hola mundo", &STYLE, None).unwrap().0;
+        let mono = measure("Hola mundo", &TextStyle { name: Some("Consolas".into()), ..STYLE }, None).unwrap().0;
+        let missing = measure("Hola mundo", &TextStyle { name: Some("No Existe 123".into()), ..STYLE }, None).unwrap().0;
+        assert!((plain - mono).abs() > 1.0, "otra fuente mide distinto");
+        assert!((plain - missing).abs() < 0.01, "si no existe, se usa la de la familia");
     }
 
     #[test]
