@@ -18,20 +18,28 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Una pantalla en captura: su último fotograma y la sesión que lo produce.
-struct Capture {
-    slot: Arc<FrameSlot>,
-    _session: CaptureSession,
+/// Órdenes para el hilo de capturas. Abrir y cerrar sesiones de Windows.Graphics.Capture hace
+/// llamadas COM entre apartamentos que bombean mensajes de ventana: desde el hilo de la UI
+/// repintarían la ventana con la `App` ya prestada (`RefCell already borrowed`). Por eso las
+/// gestiona un hilo propio.
+enum Command {
+    /// Capturas que la escena necesita ahora y a cuántos fps.
+    Sync { wanted: Vec<CaptureKey>, fps: u32 },
+    /// Cierra una captura y la vuelve a abrir si sigue haciendo falta.
+    Restart(CaptureKey),
+    /// Se responde cuando se han atendido todas las órdenes anteriores.
+    Flush(std::sync::mpsc::Sender<()>),
 }
 
 struct Inner {
     mixer: Arc<Mixer>,
     chat_messages: Mutex<Arc<Vec<ChatMessage>>>,
     preview_visible: Mutex<bool>,
-    preview_tx: async_channel::Sender<()>,
     scene: Mutex<Arc<Scene>>,
     fps: Mutex<u32>,
-    captures: Mutex<HashMap<CaptureKey, Capture>>,
+    /// Último fotograma de cada pantalla en captura (lo escribe el hilo de capturas).
+    slots: Arc<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>,
+    commands: std::sync::mpsc::Sender<Command>,
 }
 
 #[derive(Clone)]
@@ -58,56 +66,105 @@ fn visible_displays(scene: &Scene) -> impl Iterator<Item = (&Source, CaptureKey)
         .filter_map(|s| CaptureKey::for_source(&s.kind).map(|key| (s, key)))
 }
 
-impl Inner {
-    /// Abre las capturas que la escena necesita y cierra las que ya no.
-    fn sync(&self) {
-        let scene = self.scene.lock().clone();
-        let wanted: Vec<CaptureKey> = visible_displays(&scene).map(|(_, key)| key).collect();
-        let fps = *self.fps.lock();
-        let mut captures = self.captures.lock();
-        captures.retain(|key, _| wanted.contains(key));
-        for key in wanted {
-            if captures.contains_key(&key) {
+/// Hilo de capturas: dueño de las sesiones; publica los fotogramas en `slots`.
+fn capture_worker(
+    commands: std::sync::mpsc::Receiver<Command>,
+    slots: Arc<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>,
+    preview: async_channel::Sender<()>,
+) {
+    let mut sessions: HashMap<CaptureKey, CaptureSession> = HashMap::new();
+    let (mut wanted, mut fps) = (Vec::<CaptureKey>::new(), 30u32);
+    let mut running_fps = fps;
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Sync { wanted: new, fps: new_fps } => {
+                wanted = new;
+                fps = new_fps;
+            }
+            Command::Restart(key) => {
+                sessions.remove(&key);
+                slots.lock().remove(&key);
+            }
+            Command::Flush(done) => {
+                let _ = done.send(());
                 continue;
             }
-            let CaptureKey::Display { display, cursor } = &key else { continue };
-            let ids = platform::cg::active_displays();
-            let Some(id) = display.resolve(ids, platform::cg::display_uuid) else {
+        }
+        // La frecuencia se fija al abrir la captura: si cambia, se reabren todas.
+        if fps != running_fps {
+            sessions.clear();
+            slots.lock().clear();
+            running_fps = fps;
+        }
+        sessions.retain(|key, _| wanted.contains(key));
+        slots.lock().retain(|key, _| wanted.contains(key));
+        for key in &wanted {
+            if sessions.contains_key(key) {
+                continue;
+            }
+            let CaptureKey::Display { display, cursor } = key else { continue };
+            let Some(id) = display.resolve(platform::cg::active_displays(), platform::cg::display_uuid) else {
                 log::warn!("Captura de pantalla: la pantalla {display:?} no está conectada");
                 continue;
             };
             let slot = Arc::new(FrameSlot::default());
-            let (frames, preview) = (slot.clone(), self.preview_tx.clone());
-            let started = CaptureSession::start_display(id, *cursor, fps, move |frame| {
+            let (frames, signal) = (slot.clone(), preview.clone());
+            match CaptureSession::start_display(id, *cursor, fps, move |frame| {
                 frames.publish(frame);
-                let _ = preview.try_send(());
-            });
-            match started {
+                let _ = signal.try_send(());
+            }) {
                 Ok(session) => {
-                    captures.insert(key, Capture { slot, _session: session });
+                    slots.lock().insert(key.clone(), slot);
+                    sessions.insert(key.clone(), session);
                 }
                 Err(e) => log::warn!("Captura de pantalla {id}: {e}"),
             }
         }
     }
+}
+
+impl Inner {
+    /// Pide al hilo de capturas que abra las que la escena necesita y cierre las demás.
+    fn sync(&self) {
+        let scene = self.scene.lock().clone();
+        let wanted = visible_displays(&scene).map(|(_, key)| key).collect();
+        let _ = self.commands.send(Command::Sync { wanted, fps: *self.fps.lock() });
+    }
+
+    /// Espera a que el hilo de capturas atienda lo pedido hasta ahora.
+    fn flush(&self) {
+        let (done, wait) = std::sync::mpsc::channel();
+        if self.commands.send(Command::Flush(done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
 
     fn frame_of(&self, source: &Source) -> Option<PixelBuffer> {
         let key = CaptureKey::for_source(&source.kind)?;
-        self.captures.lock().get(&key)?.slot.get()
+        self.slots.lock().get(&key)?.get()
     }
 }
 
 impl Engine {
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
         let (preview_tx, preview_rx) = async_channel::bounded(1);
+        let (commands, receiver) = std::sync::mpsc::channel();
+        let slots = Arc::<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>::default();
+        let worker_slots = slots.clone();
+        let spawned = std::thread::Builder::new()
+            .name("midulive-capture".into())
+            .spawn(move || capture_worker(receiver, worker_slots, preview_tx));
+        if let Err(e) = spawned {
+            log::error!("No se pudo crear el hilo de capturas: {e}");
+        }
         let inner = Arc::new(Inner {
             mixer: Mixer::start(),
             chat_messages: Mutex::default(),
             preview_visible: Mutex::default(),
-            preview_tx,
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             fps: Mutex::new(config.video.fps),
-            captures: Mutex::default(),
+            slots,
+            commands,
         });
         inner.sync();
         (Self { inner }, preview_rx)
@@ -144,8 +201,6 @@ impl Engine {
     pub fn set_video(&self, video: &VideoSettings) {
         let changed = std::mem::replace(&mut *self.inner.fps.lock(), video.fps) != video.fps;
         if changed {
-            // La frecuencia se fija al abrir la captura: se reabren con la nueva.
-            self.inner.captures.lock().clear();
             self.inner.sync();
         }
     }
@@ -155,7 +210,7 @@ impl Engine {
 
     pub fn restart_capture(&self, kind: &SourceKind) {
         if let Some(key) = CaptureKey::for_source(kind) {
-            self.inner.captures.lock().remove(&key);
+            let _ = self.inner.commands.send(Command::Restart(key));
             self.inner.sync();
         }
     }
@@ -249,7 +304,9 @@ impl Engine {
     pub fn wait_for_outputs(&self) {}
 
     pub fn shutdown(&self) {
-        self.inner.captures.lock().clear();
+        *self.inner.scene.lock() = Arc::new(Scene::new(""));
+        self.inner.sync();
+        self.inner.flush();
     }
 }
 
@@ -280,8 +337,9 @@ mod tests {
     #[test]
     fn without_display_sources_nothing_is_captured() {
         let (engine, _preview) = Engine::new(&Config::default());
+        engine.inner.flush();
         assert!(engine.preview_frame(Canvas::Main).is_none());
-        assert!(engine.inner.captures.lock().is_empty());
+        assert!(engine.inner.slots.lock().is_empty());
     }
 
     #[test]
@@ -289,7 +347,8 @@ mod tests {
         let mut config = config_with_display();
         config.active_scene_mut().sources[0].visible = false;
         let (engine, _preview) = Engine::new(&config);
-        assert!(engine.inner.captures.lock().is_empty());
+        engine.inner.flush();
+        assert!(engine.inner.slots.lock().is_empty());
     }
 
     #[test]
@@ -306,6 +365,6 @@ mod tests {
         assert_ne!(health[0].1, FrameHealth::Missing);
         assert!(engine.native_size(config.active_scene().sources[0].id).is_some());
         engine.shutdown();
-        assert!(engine.inner.captures.lock().is_empty());
+        assert!(engine.inner.slots.lock().is_empty());
     }
 }
