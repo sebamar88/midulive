@@ -16,6 +16,21 @@ pub fn preferred_languages() -> Vec<String> {
     vec![String::from_utf16_lossy(&buffer[..len as usize - 1])]
 }
 
+/// Presión térmica del sistema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thermal {
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
+
+/// Estado térmico y modo de bajo consumo. Windows no expone el primero de forma
+/// sencilla: siempre `Nominal` y sin ahorro de energía.
+pub fn power_state() -> (Thermal, bool) {
+    (Thermal::Nominal, false)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

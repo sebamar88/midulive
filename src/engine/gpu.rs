@@ -4,7 +4,6 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
-use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
 /// Estado del compositor Metal.
@@ -74,16 +73,14 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            platform::pool(|| {
-                let info = NSProcessInfo::processInfo();
-                self.thermal = match info.thermalState() {
-                    NSProcessInfoThermalState::Fair => Thermal::Fair,
-                    NSProcessInfoThermalState::Serious => Thermal::Serious,
-                    NSProcessInfoThermalState::Critical => Thermal::Critical,
-                    _ => Thermal::Nominal,
-                };
-                self.low_power_mode = info.isLowPowerModeEnabled();
-            });
+            let (thermal, low_power_mode) = platform::power_state();
+            self.thermal = match thermal {
+                platform::Thermal::Fair => Thermal::Fair,
+                platform::Thermal::Serious => Thermal::Serious,
+                platform::Thermal::Critical => Thermal::Critical,
+                platform::Thermal::Nominal => Thermal::Nominal,
+            };
+            self.low_power_mode = low_power_mode;
         }
         GpuStats {
             renderer: renderer.clone(),

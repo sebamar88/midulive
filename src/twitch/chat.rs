@@ -7,11 +7,50 @@ use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Extremo que despierta al hilo del chat. Solo existe en Unix; en Windows no se crea y
+/// el hilo se despierta cada `POLL`, como cuando falla `pair`.
+#[cfg(unix)]
+type WakeStream = UnixStream;
+
+#[cfg(not(unix))]
+struct WakeStream(std::convert::Infallible);
+
+#[cfg(not(unix))]
+impl WakeStream {
+    fn pair() -> std::io::Result<(Self, Self)> {
+        Err(std::io::Error::from(ErrorKind::Unsupported))
+    }
+
+    fn set_nonblocking(&self, _nonblocking: bool) -> std::io::Result<()> {
+        match self.0 {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Read for &WakeStream {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0 {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Write for &WakeStream {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        match self.0 {}
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0 {}
+    }
+}
 
 const HOST: &str = "irc.chat.twitch.tv";
 const PORT: u16 = 6697;
@@ -87,7 +126,7 @@ pub enum ChatEvent {
 pub struct ChatHandle {
     outgoing: Sender<String>,
     stop: Arc<AtomicBool>,
-    waker: Option<UnixStream>,
+    waker: Option<WakeStream>,
 }
 
 impl ChatHandle {
@@ -113,7 +152,7 @@ impl Drop for ChatHandle {
 }
 
 /// Extremo del hilo del chat: se vuelve legible con cada `ChatHandle::wake`.
-struct Waker(Option<UnixStream>);
+struct Waker(Option<WakeStream>);
 
 impl Waker {
     fn drain(&self) {
@@ -128,7 +167,7 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
     let (outgoing, rx) = crossbeam_channel::bounded(32);
     let stop = Arc::new(AtomicBool::new(false));
     // Sin el par de sockets, el hilo se despierta cada `POLL` (como antes).
-    let pair = UnixStream::pair()
+    let pair = WakeStream::pair()
         .and_then(|(a, b)| {
             a.set_nonblocking(true)?;
             b.set_nonblocking(true)?;
@@ -313,7 +352,8 @@ fn session(
 
 /// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
 /// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
-fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
+#[cfg(unix)]
+fn socket_ready(sock: &impl AsFd, wake: &WakeStream, waker: &Waker, timeout: Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
     // Se redondea hacia arriba al milisegundo (como antes): nunca antes de tiempo.
@@ -325,6 +365,12 @@ fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Dur
         waker.drain();
     }
     ready > 0 && !sock_events.is_empty()
+}
+
+/// Sin despertador (Windows) esta función no se llama: el hilo lee con el plazo de `POLL`.
+#[cfg(not(unix))]
+fn socket_ready<S>(_sock: &S, _wake: &WakeStream, _waker: &Waker, _timeout: Duration) -> bool {
+    true
 }
 
 /// Texto a enviar: una sola línea de hasta 500 caracteres; `/me` se convierte en ACTION.

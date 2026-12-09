@@ -35,3 +35,34 @@ pub(crate) fn from_system_or<R>(default: R, f: impl FnOnce() -> R) -> R {
 pub(crate) fn from_system(f: impl FnOnce()) {
     from_system_or((), f);
 }
+
+/// Idiomas preferidos del usuario, el primero el principal (por ejemplo `es-ES`).
+pub fn preferred_languages() -> Vec<String> {
+    objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSLocale::preferredLanguages().iter().map(|l| l.to_string()).collect()
+    })
+}
+
+/// Presión térmica del sistema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thermal {
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
+
+/// Estado térmico y modo de bajo consumo del sistema.
+pub fn power_state() -> (Thermal, bool) {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    objc2::rc::autoreleasepool(|_| {
+        let info = NSProcessInfo::processInfo();
+        let thermal = match info.thermalState() {
+            NSProcessInfoThermalState::Fair => Thermal::Fair,
+            NSProcessInfoThermalState::Serious => Thermal::Serious,
+            NSProcessInfoThermalState::Critical => Thermal::Critical,
+            _ => Thermal::Nominal,
+        };
+        (thermal, info.isLowPowerModeEnabled())
+    })
+}
