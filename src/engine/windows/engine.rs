@@ -5,6 +5,8 @@ pub use super::stats::{FrameHealth, Levels, Stats};
 
 #[path = "card.rs"]
 mod card;
+#[path = "chat.rs"]
+mod chat;
 #[path = "compose.rs"]
 mod compose;
 #[path = "scale.rs"]
@@ -67,6 +69,10 @@ struct Inner {
     images: Mutex<HashMap<String, Option<PixelBuffer>>>,
     /// Tamaño sin recortar de cada fuente con imagen (referencia del recorte).
     native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
+    /// Mensaje del chat que enseñan las fuentes «Chat individual».
+    chat: Mutex<chat::ChatState>,
+    /// Dónde queda la tarjeta de ese mensaje en el lienzo principal, ya reposada.
+    chat_rect: Mutex<Option<card::Rect>>,
     /// Tamaño al que se pinta la vista previa.
     preview_size: Mutex<(u32, u32)>,
     /// Tarjetas ya dibujadas (texto, cuenta atrás…) con la clave de lo que las produjo.
@@ -223,22 +229,39 @@ impl Inner {
         }
     }
 
+    /// Capas de las fuentes que no son una sola imagen: el chat individual.
+    fn special_layers(&self, source: &Source, canvas: (f32, f32)) -> Option<Vec<compose::Layer>> {
+        let SourceKind::Chat(style) = &source.kind else { return None };
+        let (chat, pose) = self.chat.lock().shown(std::time::Instant::now())?;
+        let key = chat::fingerprint(&chat, source.w, style.size);
+        let frame = self.cached_frame(source.id, key, || chat::render_card(&chat, style, source.w))?;
+        self.native_sizes.lock().insert(source.id, (frame.width() as f32, frame.height() as f32));
+        let (layers, rested) = chat::layers(source, style, frame, pose, canvas);
+        *self.chat_rect.lock() = Some(rested);
+        Some(layers)
+    }
+
     /// La tarjeta de una fuente: se vuelve a dibujar solo cuando cambia su clave.
     fn cached_card(&self, id: u64, key: String, build: impl FnOnce() -> Option<card::Card>) -> Option<PixelBuffer> {
-        let mut cards = self.cards.lock();
-        if let Some((cached, frame)) = cards.get(&id)
+        self.cached_frame(id, key, || build().and_then(|card| card::rasterize(&card)))
+    }
+
+    fn cached_frame(&self, id: u64, key: String, build: impl FnOnce() -> Option<PixelBuffer>) -> Option<PixelBuffer> {
+        if let Some((cached, frame)) = self.cards.lock().get(&id)
             && *cached == key
         {
             return frame.clone();
         }
-        let frame = build().and_then(|card| card::rasterize(&card));
-        cards.insert(id, (key, frame.clone()));
+        // Se dibuja sin el cerrojo: el texto tarda.
+        let frame = build();
+        self.cards.lock().insert(id, (key, frame.clone()));
         frame
     }
 
     /// ¿Hay fuentes que cambian solas (cuenta atrás)? Con ellas la vista previa se refresca sin capturas.
     fn has_animation(&self) -> bool {
-        self.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Countdown(_)))
+        let countdown = self.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Countdown(_)));
+        countdown || self.chat.lock().animating(std::time::Instant::now())
     }
 
     fn image(&self, path: &str) -> Option<PixelBuffer> {
@@ -249,13 +272,17 @@ impl Inner {
     fn compose_main(&self, width: usize, height: usize) -> Option<PixelBuffer> {
         let scene = self.scene.lock().clone();
         let video = self.video.lock().clone();
+        // Lo vuelve a poner la fuente del chat si hay mensaje que enseñar.
+        *self.chat_rect.lock() = None;
         let layers = compose::layers_for(
             &scene,
             |source| self.source_frame(source),
             |id, size| {
                 self.native_sizes.lock().insert(id, size);
             },
+            |source| self.special_layers(source, (video.width as f32, video.height as f32)),
         );
+
         let k = width as f32 / video.width.max(1) as f32;
         if (k - 1.0).abs() < f32::EPSILON {
             compose::render(&layers, width, height, 0)
@@ -304,6 +331,8 @@ impl Engine {
             stream: Mutex::default(),
             images: Mutex::default(),
             native_sizes: Mutex::default(),
+            chat: Mutex::default(),
+            chat_rect: Mutex::default(),
             preview_size: Mutex::default(),
             cards: Mutex::default(),
             last_output: Mutex::default(),
@@ -314,12 +343,16 @@ impl Engine {
         let weak = Arc::downgrade(&inner);
         let ticker = std::thread::Builder::new().name("midulive-tick".into()).spawn(move || {
             // Refresca la vista previa de lo que cambia sin que llegue un fotograma de captura.
+            let mut was_animating = false;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(33));
                 let Some(inner) = weak.upgrade() else { return };
-                if inner.stream.lock().is_none() && *inner.preview_visible.lock() && inner.has_animation() {
+                let animating = inner.has_animation();
+                // Un último fotograma al acabar, con el estado reposado.
+                if (animating || was_animating) && inner.stream.lock().is_none() && *inner.preview_visible.lock() {
                     let _ = tick_tx.try_send(());
                 }
+                was_animating = animating;
             }
         });
         if let Err(e) = ticker {
@@ -340,7 +373,9 @@ impl Engine {
         self.inner.chat_messages.lock().clone()
     }
 
-    pub fn set_chat_highlight(&self, _chat: Option<ChatHighlight>) {}
+    pub fn set_chat_highlight(&self, chat: Option<ChatHighlight>) {
+        self.inner.chat.lock().set(chat.map(Arc::new), std::time::Instant::now());
+    }
     pub fn set_twitch_alert(&self, _alert: Option<TwitchAlert>) {}
 
     pub fn set_scene(&self, scene: &Scene) {
@@ -475,8 +510,8 @@ impl Engine {
         *self.inner.preview_visible.lock()
     }
 
-    pub fn chat_rect(&self, _canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
-        None
+    pub fn chat_rect(&self, canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
+        if canvas == Canvas::Main { *self.inner.chat_rect.lock() } else { None }
     }
 
     pub fn native_size(&self, source_id: u64) -> Option<(f32, f32)> {
@@ -720,6 +755,45 @@ mod tests {
         assert!(engine.inner.has_animation());
         assert!(engine.preview_frame(Canvas::Main).is_some());
         assert!(countdown_size(&countdown).is_some_and(|(w, h)| w > 50.0 && h > 50.0));
+    }
+
+    fn chat_config() -> Config {
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        let mut chat = Source::new("Chat", SourceKind::Chat(Default::default()), (640, 360));
+        (chat.x, chat.y, chat.w, chat.h) = (20.0, 100.0, 400.0, 240.0);
+        config.active_scene_mut().sources = vec![chat];
+        config
+    }
+
+    fn lit_pixels(frame: &PixelBuffer) -> usize {
+        let lock = frame.lock_read().unwrap();
+        lock.plane(0).unwrap().data.chunks_exact(4).filter(|p| p[0] > 10 || p[1] > 10 || p[2] > 10).count()
+    }
+
+    #[test]
+    fn a_chat_message_appears_animates_and_reports_its_rect_then_goes_away() {
+        let config = chat_config();
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 640, 360);
+        assert_eq!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()), 0, "sin mensaje, nada");
+        assert!(engine.chat_rect(Canvas::Main).is_none());
+        let message = ChatHighlight { key: 1, name: "midu".into(), color: 0xFFD600, text: "Hola a todos".into(), ..Default::default() };
+        engine.set_chat_highlight(Some(message));
+        assert!(engine.inner.has_animation(), "entra animado");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(!engine.inner.has_animation());
+        let frame = engine.preview_frame(Canvas::Main).unwrap();
+        assert!(lit_pixels(&frame) > 2000, "la tarjeta se ve");
+        let (x, y, w, h) = engine.chat_rect(Canvas::Main).expect("rect para el editor");
+        assert_eq!(x, 20.0);
+        assert_eq!(y + h, 340.0, "pegada al borde inferior de su caja");
+        assert!(w > 50.0);
+        engine.set_chat_highlight(None);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()), 0, "ya se fue");
+        assert!(engine.chat_rect(Canvas::Main).is_none());
     }
 
     #[test]

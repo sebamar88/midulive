@@ -81,10 +81,16 @@ pub fn layers_for(
     scene: &Scene,
     mut frame_for: impl FnMut(&Source) -> Option<PixelBuffer>,
     mut note_size: impl FnMut(u64, (f32, f32)),
+    mut special: impl FnMut(&Source) -> Option<Vec<Layer>>,
 ) -> Vec<Layer> {
     let mut layers = Vec::with_capacity(scene.sources.len());
     for source in &scene.sources {
         if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+            continue;
+        }
+        // Fuentes que se resuelven en varias capas propias (chat, alertas): no pasan por `frame_for`.
+        if matches!(source.kind, SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::TwitchAlerts(_)) {
+            layers.extend(special(source).unwrap_or_default());
             continue;
         }
         if let SourceKind::Color { rgb } = &source.kind {
@@ -484,7 +490,7 @@ mod tests {
         let mut second = shown.clone();
         second.kind = SourceKind::Color { rgb: 0x00FF00 };
         scene.sources = vec![shown, hidden, tiny, second];
-        let layers = layers_for(&scene, |_| None, |_, _| {});
+        let layers = layers_for(&scene, |_| None, |_, _| {}, |_| None);
         assert_eq!(layers.len(), 2);
         assert!(matches!(layers[0].content, Content::Color(0xFF0000)));
         assert!(matches!(layers[1].content, Content::Color(0x00FF00)));
@@ -500,7 +506,7 @@ mod tests {
         source.h = 100.0;
         scene.sources = vec![source];
         let mut noted = None;
-        let layers = layers_for(&scene, |_| Some(solid(200, 100, [1, 2, 3, 255])), |id, size| noted = Some((id, size)));
+        let layers = layers_for(&scene, |_| Some(solid(200, 100, [1, 2, 3, 255])), |id, size| noted = Some((id, size)), |_| None);
         assert_eq!(noted.unwrap().1, (200.0, 100.0));
         let layer = &layers[0];
         assert_eq!((layer.w, layer.h), (100.0, 50.0));
@@ -515,9 +521,26 @@ mod tests {
         source.h = 100.0;
         source.crop = Crop { left: 100.0, top: 0.0, right: 0.0, bottom: 0.0 };
         scene.sources = vec![source];
-        let layers = layers_for(&scene, |_| Some(solid(200, 100, [0; 4])), |_, _| {});
+        let layers = layers_for(&scene, |_| Some(solid(200, 100, [0; 4])), |_, _| {}, |_| None);
         assert_eq!(layers[0].region, [0.5, 0.0, 1.0, 1.0]);
         assert_eq!((layers[0].x, layers[0].y, layers[0].w, layers[0].h), (50.0, 0.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn chat_sources_are_resolved_by_the_special_hook_in_scene_order() {
+        let mut scene = Scene::new("s");
+        let mut below = Source::new("a", SourceKind::Color { rgb: 0xFF0000 }, (10, 10));
+        (below.w, below.h) = (10.0, 10.0);
+        let mut chat = Source::new("Chat", SourceKind::Chat(Default::default()), (10, 10));
+        (chat.w, chat.h) = (10.0, 10.0);
+        let mut above = below.clone();
+        above.kind = SourceKind::Color { rgb: 0x00FF00 };
+        scene.sources = vec![below, chat, above];
+        let layers = layers_for(&scene, |_| None, |_, _| {}, |_| Some(vec![Layer::color(0x0000FF, (0.0, 0.0, 1.0, 1.0), 1.0)]));
+        let colors: Vec<_> = layers.iter().map(|l| match l.content { Content::Color(c) => c, _ => 0 }).collect();
+        assert_eq!(colors, vec![0xFF0000, 0x0000FF, 0x00FF00]);
+        // Sin nada que mostrar, la fuente no aporta capas.
+        assert_eq!(layers_for(&scene, |_| None, |_, _| {}, |_| None).len(), 2);
     }
 
     #[test]
@@ -528,7 +551,7 @@ mod tests {
         source.h = 100.0;
         source.effects = Effects { shadow: true, ..Effects::default() };
         scene.sources = vec![source];
-        let layers = layers_for(&scene, |_| Some(solid(100, 100, [0; 4])), |_, _| {});
+        let layers = layers_for(&scene, |_| Some(solid(100, 100, [0; 4])), |_, _| {}, |_| None);
         assert_eq!(layers.len(), 2);
         assert!(layers[0].shadow.is_some() && layers[1].shadow.is_none());
     }
