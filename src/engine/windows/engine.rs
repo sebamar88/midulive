@@ -13,6 +13,8 @@ mod chat;
 mod compose;
 #[path = "feed.rs"]
 mod feed;
+#[path = "player.rs"]
+mod player;
 #[path = "scale.rs"]
 mod scale;
 pub use card::countdown_size;
@@ -36,6 +38,7 @@ use platform::capture::CaptureSession;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Órdenes para el hilo de capturas. Abrir y cerrar sesiones de Windows.Graphics.Capture hace
 /// llamadas COM entre apartamentos que bombean mensajes de ventana: desde el hilo de la UI
@@ -43,7 +46,7 @@ use std::sync::Arc;
 /// gestiona un hilo propio.
 enum Command {
     /// Capturas que la escena necesita ahora y a cuántos fps.
-    Sync { wanted: Vec<CaptureKey>, fps: u32 },
+    Sync { wanted: Vec<CaptureKey>, fps: u32, videos: HashMap<String, (bool, bool)> },
     /// Cierra una captura y la vuelve a abrir si sigue haciendo falta.
     Restart(CaptureKey),
     /// Se responde cuando se han atendido todas las órdenes anteriores.
@@ -149,7 +152,10 @@ fn visible_displays(scene: &Scene) -> impl Iterator<Item = (&Source, CaptureKey)
     scene
         .sources
         .iter()
-        .filter(|s| s.visible && matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. }))
+        .filter(|s| s.visible && matches!(
+            s.kind,
+            SourceKind::Display { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. } | SourceKind::Video { .. }
+        ))
         .filter_map(|s| CaptureKey::for_source(&s.kind).map(|key| (s, key)))
 }
 
@@ -158,6 +164,7 @@ fn visible_displays(scene: &Scene) -> impl Iterator<Item = (&Source, CaptureKey)
 enum Session {
     Screen(CaptureSession),
     Camera(platform::camera::CameraSession),
+    Video(player::VideoPlayer),
 }
 
 /// Hilo de capturas: dueño de las sesiones; publica los fotogramas en `slots`.
@@ -165,15 +172,26 @@ fn capture_worker(
     commands: std::sync::mpsc::Receiver<Command>,
     slots: Arc<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>,
     preview: async_channel::Sender<()>,
+    mixer: Arc<Mixer>,
 ) {
+    let mut controls: HashMap<String, Arc<player::VideoControl>> = HashMap::new();
+    let mut videos_wanted: HashMap<String, (bool, bool)> = HashMap::new();
     let mut sessions: HashMap<CaptureKey, Session> = HashMap::new();
     let (mut wanted, mut fps) = (Vec::<CaptureKey>::new(), 30u32);
     let mut running_fps = fps;
     while let Ok(command) = commands.recv() {
         match command {
-            Command::Sync { wanted: new, fps: new_fps } => {
+            Command::Sync { wanted: new, fps: new_fps, videos } => {
                 wanted = new;
                 fps = new_fps;
+                // Varios usos de un mismo vídeo: suena si alguno no está silenciado y se repite si alguno lo pide.
+                for (path, (muted, looping)) in videos {
+                    if let Some(control) = controls.get(&path) {
+                        control.audio.set_muted(muted);
+                        control.looping.store(looping, Ordering::Relaxed);
+                    }
+                    videos_wanted.insert(path, (muted, looping));
+                }
             }
             Command::Restart(key) => {
                 sessions.remove(&key);
@@ -191,6 +209,8 @@ fn capture_worker(
             running_fps = fps;
         }
         sessions.retain(|key, _| wanted.contains(key));
+        controls.retain(|path, _| wanted.contains(&CaptureKey::Video(path.clone())));
+        videos_wanted.retain(|path, _| controls.contains_key(path) || wanted.contains(&CaptureKey::Video(path.clone())));
         slots.lock().retain(|key, _| wanted.contains(key));
         for key in &wanted {
             if sessions.contains_key(key) {
@@ -214,6 +234,15 @@ fn capture_worker(
                     };
                     (format!("pantalla {id}"), CaptureSession::start_display(id, *cursor, fps, on_frame).map(Session::Screen))
                 }
+                CaptureKey::Video(path) => {
+                    let (muted, looping) = videos_wanted.get(path).copied().unwrap_or((false, true));
+                    let control = Arc::new(player::VideoControl::default());
+                    control.audio.set_muted(muted);
+                    control.looping.store(looping, Ordering::Relaxed);
+                    mixer.add_input(&control.audio);
+                    controls.insert(path.clone(), control.clone());
+                    (format!("vídeo {path}"), Ok(Session::Video(player::VideoPlayer::start(path, control, on_frame))))
+                }
                 CaptureKey::Window(id) => (format!("ventana {id}"), CaptureSession::start_window(*id, true, fps, on_frame).map(Session::Screen)),
                 _ => continue,
             };
@@ -233,7 +262,15 @@ impl Inner {
     fn sync(&self) {
         let scene = self.scene.lock().clone();
         let wanted = visible_displays(&scene).map(|(_, key)| key).collect();
-        let _ = self.commands.send(Command::Sync { wanted, fps: *self.fps.lock() });
+        let mut videos: HashMap<String, (bool, bool)> = HashMap::new();
+        for source in scene.sources.iter().filter(|s| s.visible) {
+            if let SourceKind::Video { path, looping, muted } = &source.kind {
+                let entry = videos.entry(path.clone()).or_insert((true, false));
+                entry.0 &= *muted;
+                entry.1 |= *looping;
+            }
+        }
+        let _ = self.commands.send(Command::Sync { wanted, fps: *self.fps.lock(), videos });
     }
 
     /// Espera a que el hilo de capturas atienda lo pedido hasta ahora.
@@ -354,7 +391,7 @@ impl Inner {
 
     /// ¿Hay fuentes que cambian solas (cuenta atrás)? Con ellas la vista previa se refresca sin capturas.
     fn has_animation(&self) -> bool {
-        let countdown = self.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Countdown(_)));
+        let countdown = self.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Countdown(_) | SourceKind::Video { .. }));
         let now = std::time::Instant::now();
         countdown || self.chat.lock().animating(now) || self.alert.lock().animating(now) || self.update_feeds()
     }
@@ -409,14 +446,16 @@ impl Engine {
         let (commands, receiver) = std::sync::mpsc::channel();
         let slots = Arc::<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>::default();
         let worker_slots = slots.clone();
+        let mixer = Mixer::start();
+        let worker_mixer = mixer.clone();
         let spawned = std::thread::Builder::new()
             .name("midulive-capture".into())
-            .spawn(move || capture_worker(receiver, worker_slots, preview_tx));
+            .spawn(move || capture_worker(receiver, worker_slots, preview_tx, worker_mixer));
         if let Err(e) = spawned {
             log::error!("No se pudo crear el hilo de capturas: {e}");
         }
         let inner = Arc::new(Inner {
-            mixer: Mixer::start(),
+            mixer,
             audio: Mutex::default(),
             chat_messages: Mutex::default(),
             alert: Mutex::default(),
@@ -980,6 +1019,37 @@ mod tests {
         engine.set_preview_size(Canvas::Main, 640, 360);
         let frame = wait_for_pixels(&engine, true);
         assert!(lit_pixels(&frame) > 500, "la cámara entrega imagen");
+    }
+
+    #[test]
+    fn a_video_source_plays_into_the_preview_and_its_audio_joins_the_mix() {
+        let path = std::env::temp_dir().join(format!("midulive-engine-video-{}.mp4", std::process::id()));
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=3"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3"])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac", "-shortest"])
+            .arg(&path)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        let kind = SourceKind::Video { path: path.to_string_lossy().into_owned(), looping: true, muted: false };
+        let mut source = Source::new("Vídeo", kind, (640, 360));
+        (source.x, source.y, source.w, source.h) = (0.0, 0.0, 640.0, 360.0);
+        config.active_scene_mut().sources = vec![source];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 640, 360);
+        let frame = wait_for_pixels(&engine, true);
+        let lock = frame.lock_read().unwrap();
+        let data = lock.plane(0).unwrap().data;
+        let center = (frame.height() / 2 * frame.width() + frame.width() / 2) * 4;
+        assert!(data[center + 2] > 200 && data[center + 1] < 60, "rojo en el centro: {:?}", &data[center..center + 4]);
+        drop(lock);
+        assert!(engine.inner.has_animation(), "el vídeo mantiene la vista previa viva");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

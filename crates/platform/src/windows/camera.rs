@@ -16,7 +16,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, PWSTR};
 
 /// `MF_SOURCE_READER_FIRST_VIDEO_STREAM` y las banderas de `ReadSample` de mfreadwrite.h.
-const FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
+pub(super) const FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
 const FLAG_ERROR: u32 = 0x1;
 const FLAG_END_OF_STREAM: u32 = 0x2;
 const FLAG_TYPE_CHANGED: u32 = 0x20;
@@ -157,7 +157,7 @@ fn open_reader(source: &IMFMediaSource) -> Result<IMFSourceReader, String> {
 }
 
 /// Ancho, alto y paso de fila (negativo: la imagen viene de abajo arriba) de lo que entrega el lector.
-fn output_layout(reader: &IMFSourceReader) -> Option<(usize, usize, i32)> {
+pub(super) fn output_layout(reader: &IMFSourceReader) -> Option<(usize, usize, i32)> {
     // SAFETY: lecturas de atributos sobre el tipo de medio vigente.
     unsafe {
         let media = reader.GetCurrentMediaType(FIRST_VIDEO_STREAM).ok()?;
@@ -201,7 +201,7 @@ fn read_loop(reader: &IMFSourceReader, stop: &AtomicBool, on_frame: &dyn Fn(Pixe
 }
 
 /// Copia RGB32 (la X es basura) a BGRA opaco de arriba abajo.
-fn copy_frame(data: &[u8], width: usize, height: usize, stride: i32) -> Option<PixelBuffer> {
+pub(super) fn copy_frame(data: &[u8], width: usize, height: usize, stride: i32) -> Option<PixelBuffer> {
     let pitch = stride.unsigned_abs() as usize;
     if pitch < width * 4 || data.len() < pitch * height {
         return None;
