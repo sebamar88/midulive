@@ -2479,10 +2479,8 @@ impl Render for PreviewView {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
                                         #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
-                                        // shortcut: sin vista previa en Windows hasta que el compositor entregue
-                                        // fotogramas; entonces se pinta como `RenderImage` de GPUI.
                                         #[cfg(not(target_os = "macos"))]
-                                        let _ = (frame, rect);
+                                        crate::ui::preview::paint(usize::from(*canvas != Canvas::Main), *rect, frame, window, cx);
                                     }
                                 }
                                 if rects.len() > 1 {

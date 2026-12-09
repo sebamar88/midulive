@@ -100,18 +100,20 @@ impl CaptureSession {
     pub fn start_display(
         display_id: u32,
         show_cursor: bool,
+        fps: u32,
         on_frame: impl Fn(PixelBuffer) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let display = cg::displays()
             .into_iter()
             .find(|d| d.id == display_id)
             .ok_or_else(|| format!("la pantalla {display_id} ya no está conectada"))?;
-        Self::start_inner(display, show_cursor, Arc::new(on_frame)).map_err(|e| e.message())
+        Self::start_inner(display, show_cursor, fps, Arc::new(on_frame)).map_err(|e| e.message())
     }
 
     fn start_inner(
         display: cg::Display,
         show_cursor: bool,
+        fps: u32,
         on_frame: Arc<dyn Fn(PixelBuffer) + Send + Sync>,
     ) -> WinResult<Self> {
         // SAFETY: inicializa WinRT en este hilo; si ya lo estaba (S_FALSE) o lo está de otro modo, se ignora.
@@ -132,10 +134,23 @@ impl CaptureSession {
             item.Size()?,
         )?;
         let reader = Mutex::new(Reader { device, context, staging: None });
+        // La pantalla entrega a su frecuencia (60 Hz o más): se descartan los cuadros que sobran
+        // antes de copiarlos a CPU, que es lo caro.
+        let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 240)));
+        let last = Mutex::new(None::<std::time::Instant>);
         let token = pool.FrameArrived(&TypedEventHandler::new(
             move |pool: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
                 let Some(pool) = pool.as_ref() else { return Ok(()) };
                 let frame = pool.TryGetNextFrame()?;
+                {
+                    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = std::time::Instant::now();
+                    // Se admite 10 % de margen: el reloj de la pantalla no es exacto.
+                    if last.is_some_and(|t| now.duration_since(t) < interval.mul_f32(0.9)) {
+                        return Ok(());
+                    }
+                    *last = Some(now);
+                }
                 let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                 // SAFETY: la superficie del cuadro es una textura D3D11.
                 let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -173,7 +188,7 @@ mod tests {
     fn captures_a_frame_from_the_main_display() {
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
-        let _session = CaptureSession::start_display(cg::main_display_id(), false, move |frame| {
+        let _session = CaptureSession::start_display(cg::main_display_id(), false, 30, move |frame| {
             let _ = tx.lock().unwrap().send(frame);
         })
         .expect("empezar la captura");
@@ -184,6 +199,6 @@ mod tests {
 
     #[test]
     fn unknown_display_is_an_error_not_a_panic() {
-        assert!(CaptureSession::start_display(999, false, |_| {}).is_err());
+        assert!(CaptureSession::start_display(999, false, 30, |_| {}).is_err());
     }
 }

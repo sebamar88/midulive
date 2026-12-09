@@ -31,6 +31,21 @@ impl PixelBuffer {
         self.height
     }
 
+    /// Identifica el contenido: dos clones del mismo fotograma comparten identificador.
+    pub fn id(&self) -> usize {
+        self.data.as_ptr() as usize
+    }
+
+    /// Los píxeles BGRA sin relleno al final de cada fila (`width * 4` bytes por fila).
+    pub fn to_tight_bgra(&self) -> Vec<u8> {
+        let row = self.width * 4;
+        let mut out = Vec::with_capacity(row * self.height);
+        for y in 0..self.height {
+            out.extend_from_slice(&self.data[y * self.stride..y * self.stride + row]);
+        }
+        out
+    }
+
     pub fn pixel_format(&self) -> u32 {
         PIXEL_FORMAT_BGRA
     }
@@ -68,6 +83,20 @@ mod tests {
         assert!(PixelBuffer::from_bgra(2, 2, 8, vec![0; 15]).is_none());
         assert!(PixelBuffer::from_bgra(2, 2, 7, vec![0; 16]).is_none());
         assert!(PixelBuffer::from_bgra(2, 2, 8, vec![0; 16]).is_some());
+    }
+
+    #[test]
+    fn to_tight_bgra_drops_row_padding() {
+        // 1 píxel por fila, 8 bytes de stride: los 4 últimos de cada fila son relleno.
+        let buffer = PixelBuffer::from_bgra(1, 2, 8, vec![1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0]).unwrap();
+        assert_eq!(buffer.to_tight_bgra(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn clones_share_an_id() {
+        let buffer = PixelBuffer::from_bgra(1, 1, 4, vec![0; 4]).unwrap();
+        assert_eq!(buffer.id(), buffer.clone().id());
+        assert_ne!(buffer.id(), PixelBuffer::from_bgra(1, 1, 4, vec![0; 4]).unwrap().id());
     }
 
     #[test]
