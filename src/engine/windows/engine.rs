@@ -817,7 +817,6 @@ impl Engine {
         let mut stats = Stats::default();
         if let Some(stream) = self.inner.stream.lock().as_ref() {
             stats.streaming = stream.is_broadcasting();
-            stats.stream_secs = stream.started().elapsed().as_secs();
             stream.fill_stats(&mut stats, Canvas::Main);
         }
         stats
@@ -878,9 +877,15 @@ mod tests {
         let path = engine.start_record(&config).expect("empezar a grabar");
         assert!(engine.is_recording() && !engine.is_streaming());
         assert_eq!(engine.start_record(&config).unwrap(), path, "grabar dos veces no abre otro archivo");
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let stats = engine.stats();
+        assert!(stats.recording && !stats.streaming, "la interfaz ve que se graba: {stats:?}");
+        assert!(stats.record_bytes > 0, "bytes escritos: {stats:?}");
+        assert_eq!(stats.stream_secs, 0, "sin emisión, el reloj del directo no corre");
         std::thread::sleep(std::time::Duration::from_millis(2500));
         assert_eq!(engine.stop_record(), Some(path.clone()));
         assert!(!engine.is_recording());
+        assert!(!engine.stats().recording);
         assert_eq!(engine.stop_record(), None);
         engine.wait_for_outputs();
         let probe = std::process::Command::new("ffprobe")
@@ -1291,6 +1296,30 @@ mod tests {
         let (twitch, other) = (off_red(&twitch_out), off_red(&other_out));
         assert!(twitch > 2000, "Twitch lleva la alerta: {twitch}");
         assert!(other < 500, "el otro destino sigue rojo liso: {other}");
+    }
+
+    /// Un destino que llega con la grabación ya en marcha: tope de bitrate y audio propios de su plataforma.
+    #[test]
+    fn a_destination_added_over_a_recording_gets_its_bitrate_cap_and_audio_rate() {
+        let dir = std::env::temp_dir().join(format!("midulive-late-dest-{}", std::process::id()));
+        let mut config = Config::default();
+        config.video.width = 320;
+        config.video.height = 180;
+        config.output.video_bitrate_kbps = 9000;
+        config.output.record_dir = dir.to_string_lossy().into_owned();
+        let (engine, _preview) = Engine::new(&config);
+        engine.start_record(&config).expect("grabar");
+        assert_eq!(engine.stats().bitrates[0].target, 9000);
+        let mut dest = Destination::new(crate::config::Platform::Instagram);
+        dest.enabled = true;
+        dest.server = "rtmp://127.0.0.1:1/live".into();
+        dest.key = "x".into();
+        engine.add_destination(&dest, &config).expect("sumar el destino");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(engine.stats().bitrates[0].target, 6000, "Instagram no admite más de 6000 kbps");
+        assert!(engine.inner.mixer.encoding_rates().contains(&44_100), "audio a 44,1 kHz para Instagram");
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

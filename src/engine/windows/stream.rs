@@ -87,10 +87,16 @@ pub struct Stream {
     encoder: EncoderConfig,
     /// A qué sinks llega cada paquete de audio.
     audio: Arc<RwLock<Vec<Arc<Sink>>>>,
+    mixer: Arc<Mixer>,
+    /// Bitrate de vídeo objetivo, compartido con los hilos de vídeo: baja si llega un destino con tope menor.
+    bitrate: Arc<AtomicU32>,
     workers: OutputWorkers,
     options: BroadcastOptions,
     info: StreamInfo,
     started: Instant,
+    /// Desde cuándo se emite y desde cuándo se graba (para los relojes de la interfaz).
+    broadcast_since: Mutex<Option<Instant>>,
+    record_since: Mutex<Option<Instant>>,
 }
 
 fn profile(p: H264Profile) -> Profile {
@@ -107,7 +113,14 @@ fn open_encoder(config: &EncoderConfig) -> Result<H264Encoder> {
 }
 
 /// Pone en marcha el hilo de vídeo de un codificador ya abierto.
-fn spawn_lane(encoder: H264Encoder, config: &EncoderConfig, sink: Arc<Sink>, source: FrameSource, started: Instant) -> Result<Lane> {
+fn spawn_lane(
+    encoder: H264Encoder,
+    config: &EncoderConfig,
+    sink: Arc<Sink>,
+    source: FrameSource,
+    started: Instant,
+    bitrate: Arc<AtomicU32>,
+) -> Result<Lane> {
     let hardware = encoder.is_hardware();
     let keyframe_flag = Arc::new(AtomicBool::new(true));
     let flag = keyframe_flag.clone();
@@ -126,6 +139,8 @@ fn spawn_lane(encoder: H264Encoder, config: &EncoderConfig, sink: Arc<Sink>, sou
         height: config.height as usize,
         fps: config.fps,
         started,
+        bitrate,
+        applied_kbps: config.bitrate_kbps,
     };
     let thread = std::thread::Builder::new()
         .name("midulive-video".into())
@@ -204,7 +219,8 @@ impl Stream {
             }
         }
 
-        let main = spawn_lane(encoder, &encoder_config, sink, source, started)?;
+        let bitrate = Arc::new(AtomicU32::new(kbps));
+        let main = spawn_lane(encoder, &encoder_config, sink, source, started, bitrate.clone())?;
         if !others.is_empty() {
             *main.sink.broadcaster.write() =
                 Some(Broadcaster::start(workers.clone(), &others, options, headers, main.keyframe.clone()));
@@ -215,10 +231,14 @@ impl Stream {
             twitch_source,
             encoder: encoder_config,
             audio: fanout,
+            mixer: mixer.clone(),
+            bitrate: bitrate.clone(),
             workers,
             options,
             info,
             started,
+            broadcast_since: Mutex::new(None),
+            record_since: Mutex::new(None),
         };
         for dest in &twitch_dests {
             stream.add(dest);
@@ -239,14 +259,15 @@ impl Stream {
     fn twitch_lane<'a>(&self, slot: &'a mut Option<Lane>) -> Option<&'a Lane> {
         if slot.is_none() {
             let source = self.twitch_source.clone()?;
-            let lane = open_encoder(&self.encoder)
+            let config = EncoderConfig { bitrate_kbps: self.bitrate.load(Ordering::Relaxed), ..self.encoder.clone() };
+            let lane = open_encoder(&config)
                 .and_then(|encoder| {
                     let sink = Arc::new(Sink::default());
                     // Los destinos que lleguen más tarde necesitan los metadatos y el audio ya enviados.
                     let mut headers = self.main.sink.headers.lock().clone();
                     headers.video.clear();
                     *sink.headers.lock() = headers;
-                    spawn_lane(encoder, &self.encoder, sink, source, self.started)
+                    spawn_lane(encoder, &config, sink, source, self.started, self.bitrate.clone())
                 })
                 .inspect_err(|e| log::warn!("Alertas de Twitch no disponibles en la emisión: {e:#}"))
                 .ok()?;
@@ -258,6 +279,18 @@ impl Stream {
 
     /// Suma un destino, también en pleno directo o con solo una grabación en marcha.
     pub fn add(&self, dest: &Destination) {
+        // Todos los destinos reciben el mismo vídeo: manda el tope más bajo.
+        let cap = dest.platform.max_bitrate_kbps();
+        if self.bitrate.fetch_min(cap, Ordering::Relaxed) > cap {
+            log::info!("Bitrate de vídeo a {cap} kbps por el tope de {}", dest.name);
+        }
+        let rate = dest.platform.audio_rate();
+        if rate != 48_000 {
+            let audio = self.audio.clone();
+            if let Err(e) = self.mixer.add_rate(rate, self.info.audio_kbps, Box::new(move |pkt| push_all(&audio, &pkt))) {
+                log::warn!("Audio a {rate} Hz no disponible: {e:#}");
+            }
+        }
         let mut twitch = self.twitch.lock();
         let lane = if dest.platform == Platform::Twitch && self.twitch_source.is_some() {
             self.twitch_lane(&mut twitch).unwrap_or(&self.main)
@@ -271,6 +304,8 @@ impl Stream {
         });
         broadcaster.add(dest);
         broadcaster.adopt_headers(&headers);
+        drop(guard);
+        self.broadcast_since.lock().get_or_insert_with(Instant::now);
     }
 
     /// Quita un destino. `true` si ya no queda nada que hacer (ni destinos ni grabación).
@@ -291,6 +326,9 @@ impl Stream {
             self.close_twitch(twitch.take());
         }
         drop(twitch);
+        if !self.is_broadcasting() {
+            *self.broadcast_since.lock() = None;
+        }
         !self.is_broadcasting() && !self.is_recording()
     }
 
@@ -308,6 +346,7 @@ impl Stream {
         }
         let lane = self.twitch.lock().take();
         self.close_twitch(lane);
+        *self.broadcast_since.lock() = None;
         !self.is_recording()
     }
 
@@ -322,6 +361,7 @@ impl Stream {
         let path = recorder.path.clone();
         *guard = Some(recorder);
         drop(guard);
+        *self.record_since.lock() = Some(Instant::now());
         // El MP4 empieza en un keyframe.
         (self.main.keyframe)(None, KeyframeNeed::Now);
         Ok(path)
@@ -331,6 +371,7 @@ impl Stream {
     pub fn stop_recording(&self) -> Option<(PathBuf, bool)> {
         // Al soltar el grabador se cierra su canal y su hilo remata el archivo.
         let recorder = self.main.sink.recorder.write().take()?;
+        *self.record_since.lock() = None;
         Some((recorder.path.clone(), !self.is_broadcasting()))
     }
 
@@ -352,6 +393,15 @@ impl Stream {
     }
 
     pub fn fill_stats(&self, stats: &mut Stats, canvas: crate::config::Canvas) {
+        stats.stream_secs = self.broadcast_since.lock().map_or(0, |t| t.elapsed().as_secs());
+        if let Some(since) = *self.record_since.lock() {
+            stats.recording = true;
+            stats.record_secs = since.elapsed().as_secs();
+            if let Some(r) = self.main.sink.recorder.read().as_ref() {
+                stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                stats.record_error = r.error.lock().clone();
+            }
+        }
         let twitch = self.twitch.lock();
         for lane in std::iter::once(&self.main).chain(twitch.as_ref()) {
             stats.frames_encoded += lane.counters.encoded.load(Ordering::Relaxed);
@@ -408,6 +458,8 @@ struct VideoLoop {
     height: usize,
     fps: u32,
     started: Instant,
+    bitrate: Arc<AtomicU32>,
+    applied_kbps: u32,
 }
 
 /// Marca de tiempo en ms que nunca repite ni retrocede: tras un tirón del sistema dos
@@ -436,6 +488,12 @@ impl VideoLoop {
             };
             if self.keyframe.swap(false, Ordering::Relaxed) {
                 self.encoder.request_keyframe();
+            }
+            let wanted = self.bitrate.load(Ordering::Relaxed);
+            if wanted != self.applied_kbps {
+                self.encoder.set_bitrate(wanted);
+                self.applied_kbps = wanted;
+                self.counters.kbps_target.store(wanted, Ordering::Relaxed);
             }
             let pts_ms = strictly_increasing(&mut last_pts, Instant::now().saturating_duration_since(self.started).as_millis() as u64);
             match self.encoder.encode(&frame, pts_ms) {

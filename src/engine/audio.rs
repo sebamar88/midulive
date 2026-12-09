@@ -834,6 +834,12 @@ impl Mixer {
         }
     }
 
+    /// Frecuencias a las que se codifica ahora mismo.
+    #[cfg(test)]
+    pub fn encoding_rates(&self) -> Vec<u32> {
+        self.encodings.lock().iter().map(|e| e.rate).collect()
+    }
+
     pub fn stop_encoding(&self) {
         self.encodings.lock().clear();
     }
