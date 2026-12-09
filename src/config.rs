@@ -890,13 +890,17 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
-        if url.starts_with('/') || url.starts_with('~') {
+        let drive_path = matches!(url.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+        if url.starts_with('/') || url.starts_with('~') || drive_path {
             let path = if let Some(rest) = url.strip_prefix("~/") {
                 dirs::home_dir()?.join(rest).to_string_lossy().to_string()
             } else {
                 url.to_string()
             };
-            return Some(format!("file://{path}"));
+            // En Windows la ruta empieza por la unidad y usa `\`: `file:///C:/…`.
+            let path = if drive_path || cfg!(windows) { path.replace('\\', "/") } else { path };
+            let slash = if path.starts_with('/') { "" } else { "/" };
+            return Some(format!("file://{slash}{path}"));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
@@ -2415,6 +2419,9 @@ mod canvas_tests {
         assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+        assert_eq!(url(r"C:\Users\yo\overlay.html"), Some("file:///C:/Users/yo/overlay.html".into()));
+        assert_eq!(url("D:/overlay.html"), Some("file:///D:/overlay.html".into()));
+        assert_eq!(url("localhost:3000"), Some("https://localhost:3000".into()));
     }
 
     #[test]

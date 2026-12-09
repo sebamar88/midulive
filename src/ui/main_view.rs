@@ -2477,7 +2477,12 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        // shortcut: sin vista previa en Windows hasta que el compositor entregue
+                                        // fotogramas; entonces se pinta como `RenderImage` de GPUI.
+                                        #[cfg(not(target_os = "macos"))]
+                                        let _ = (frame, rect);
                                     }
                                 }
                                 if rects.len() > 1 {

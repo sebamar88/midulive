@@ -5,7 +5,7 @@
 
 use super::flv::{self, MediaPacket, PacketKind};
 use super::rtmp::RtmpClient;
-use super::video_encoder::{KeyframeNeed, KeyframeRequester};
+use super::keyframe::{KeyframeNeed, KeyframeRequester};
 use crate::config::Destination;
 use crate::i18n::tr;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, unbounded};
@@ -737,6 +737,7 @@ mod tests {
     use crate::config::Platform;
     use crossbeam_channel::bounded;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn stop_drains_accepted_frames_on_a_healthy_destination() {
         let (port, received) = crate::engine::core::fake_server();
@@ -766,6 +767,7 @@ mod tests {
     }
 
     /// Instagram recibe el audio a 44,1 kHz, con sus cabeceras; los demás, a 48.
+    #[cfg(target_os = "macos")]
     #[test]
     fn each_destination_gets_audio_at_its_rate() {
         for (platform, rate, asc, frame) in

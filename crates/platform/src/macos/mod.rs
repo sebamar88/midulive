@@ -66,3 +66,18 @@ pub fn power_state() -> (Thermal, bool) {
         (thermal, info.isLowPowerModeEnabled())
     })
 }
+
+/// Versión del sistema tal como la da el SO y el nombre de su versión («Sonoma»…).
+pub fn os_description() -> (String, &'static str) {
+    objc2::rc::autoreleasepool(|_| {
+        let info = objc2_foundation::NSProcessInfo::processInfo();
+        let version = info.operatingSystemVersion();
+        let release = match version.majorVersion {
+            14 => "Sonoma",
+            15 => "Sequoia",
+            26 => "Tahoe",
+            _ => "unknown",
+        };
+        (info.operatingSystemVersionString().to_string(), release)
+    })
+}

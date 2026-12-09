@@ -16,6 +16,11 @@ pub fn preferred_languages() -> Vec<String> {
     vec![String::from_utf16_lossy(&buffer[..len as usize - 1])]
 }
 
+/// Versión del sistema y el nombre de su versión. Sin nombre de versión en Windows.
+pub fn os_description() -> (String, &'static str) {
+    ("Windows".to_string(), "unknown")
+}
+
 /// Presión térmica del sistema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Thermal {

@@ -4,10 +4,12 @@
 //! Backend de Windows (Win32, Media Foundation, D3D11). Solo lo que el motor
 //! necesita para arrancar; el resto se añade módulo a módulo.
 
+pub mod aac;
 pub mod cg;
+pub mod cv;
 pub mod input;
 pub mod iokit;
 pub mod process;
 pub mod system;
 
-pub use system::{Thermal, power_state, preferred_languages};
+pub use system::{Thermal, os_description, power_state, preferred_languages};

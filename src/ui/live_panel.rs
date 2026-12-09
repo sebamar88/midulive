@@ -1222,6 +1222,8 @@ mod tests {
         main.update(&mut cx, |m, _| m.engine.shutdown());
     }
 
+    // Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
     fn zooms_the_chat_and_hides_the_message_from_the_preview(cx: &mut TestAppContext) {

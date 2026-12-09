@@ -587,6 +587,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn idle_connection_sleeps_until_data_or_wake() {
         let (mut server, sock) = UnixStream::pair().unwrap();

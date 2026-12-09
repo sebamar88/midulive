@@ -1,0 +1,99 @@
+//! Dispositivos y pantallas en Windows. Por ahora solo las pantallas; cámaras y
+//! micrófonos llegan con Media Foundation y WASAPI.
+
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayInfo {
+    pub id: u32,
+    pub uuid: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: String,
+    pub app: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShareableContent {
+    pub displays: Vec<DisplayInfo>,
+    pub windows: Vec<WindowInfo>,
+}
+
+/// Windows no pide permiso para capturar la pantalla.
+pub fn screen_permission() -> bool {
+    true
+}
+
+pub fn request_screen_permission() -> bool {
+    true
+}
+
+/// Pantallas capturables. Las ventanas todavía no se listan.
+pub fn list_shareable() -> ShareableContent {
+    let (primary_w, primary_h) = platform::cg::main_display_size();
+    let displays = platform::cg::active_displays()
+        .into_iter()
+        .map(|id| {
+            // Solo se conoce el tamaño de la principal; las demás se quedan sin él.
+            let (width, height) = if id == main_display_id() { (primary_w, primary_h) } else { (0, 0) };
+            DisplayInfo { id, uuid: platform::cg::display_uuid(id), width, height }
+        })
+        .collect();
+    ShareableContent { displays, windows: Vec::new() }
+}
+
+pub fn display_names() -> HashMap<u32, String> {
+    platform::cg::active_displays().into_iter().map(|id| (id, format!("Display {id}"))).collect()
+}
+
+pub fn main_display_id() -> u32 {
+    1
+}
+
+pub fn list_cameras() -> Vec<DeviceInfo> {
+    Vec::new()
+}
+
+pub fn list_microphones() -> Vec<DeviceInfo> {
+    Vec::new()
+}
+
+pub fn default_microphone() -> Option<DeviceInfo> {
+    None
+}
+
+pub fn name_from_unique_id(_id: &str) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_cameras_or_microphones_is_not_an_error() {
+        assert!(list_cameras().is_empty());
+        assert!(list_microphones().is_empty());
+        assert_eq!(default_microphone(), None);
+    }
+
+    #[test]
+    fn shareable_lists_the_main_display_with_size() {
+        let content = list_shareable();
+        let main = content.displays.iter().find(|d| d.id == main_display_id()).expect("pantalla principal");
+        assert!(main.width > 0 && main.height > 0);
+    }
+}

@@ -4,13 +4,17 @@
 //! Midulive: alternativa nativa a OBS para macOS. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+// En Windows el motor aún es un stub: el código portable que solo usa el motor de macOS no se llama.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 #[macro_use]
 mod i18n;
 mod config;
 mod engine;
 mod logging;
+#[cfg(target_os = "macos")]
 mod obs_import;
+#[cfg(target_os = "macos")]
 mod selftest;
 mod twitch;
 mod youtube;
@@ -28,35 +32,44 @@ fn main() {
     // modo (`cargo run`, terminal), el proceso se reemplaza a sí mismo con ella
     // (`exec`, mismo PID): cambiar el entorno en marcha no es seguro, porque los
     // frameworks del sistema ya han creado hilos que podrían leerlo a la vez.
-    if std::env::var_os("Malloc").is_none() {
-        relaunch_with_env("Malloc", "1");
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("Malloc").is_none() {
+            relaunch_with_env("Malloc", "1");
+        }
     }
     logging::init();
     log::info!(
-        "Midulive {} · macOS {} · {}",
+        "Midulive {} · {} {} · {}",
         env!("CARGO_PKG_VERSION"),
+        if cfg!(target_os = "macos") { "macOS" } else { "Windows" },
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
+    #[cfg(target_os = "macos")]
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--import-obs") {
-        std::process::exit(obs_import::cli(&args));
-    }
-    if args.iter().any(|a| a == "--selftest") {
-        // La prueba corre en un hilo; el principal atiende el run loop como en la app real
-        // (AVFoundation lo necesita para entregar muestras).
-        std::thread::spawn(move || std::process::exit(selftest::run(&args)));
-        // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+    #[cfg(target_os = "macos")]
+    {
+        if args.iter().any(|a| a == "--import-obs") {
+            std::process::exit(obs_import::cli(&args));
         }
-        objc2_core_foundation::CFRunLoop::run();
-        return;
+        if args.iter().any(|a| a == "--selftest") {
+            // La prueba corre en un hilo; el principal atiende el run loop como en la app real
+            // (AVFoundation lo necesita para entregar muestras).
+            std::thread::spawn(move || std::process::exit(selftest::run(&args)));
+            // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+            }
+            objc2_core_foundation::CFRunLoop::run();
+            return;
+        }
     }
     ui::run();
 }
 
+#[cfg(target_os = "macos")]
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
 fn relaunch_with_env(key: &str, value: &str) {
