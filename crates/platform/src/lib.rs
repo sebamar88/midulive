@@ -20,6 +20,11 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
 /// Ejecuta `f` dentro de un `autoreleasepool` en macOS; en el resto de sistemas
 /// simplemente la llama. Así el motor no nombra `objc2` para liberar memoria temporal.
 #[cfg(target_os = "macos")]
