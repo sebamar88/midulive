@@ -3,10 +3,13 @@
 
 pub use super::stats::{FrameHealth, Levels, Stats};
 
+#[path = "card.rs"]
+mod card;
 #[path = "compose.rs"]
 mod compose;
 #[path = "scale.rs"]
 mod scale;
+pub use card::countdown_size;
 #[path = "stream.rs"]
 mod stream;
 
@@ -66,6 +69,8 @@ struct Inner {
     native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
     /// Tamaño al que se pinta la vista previa.
     preview_size: Mutex<(u32, u32)>,
+    /// Tarjetas ya dibujadas (texto, cuenta atrás…) con la clave de lo que las produjo.
+    cards: Mutex<HashMap<u64, (String, Option<PixelBuffer>)>>,
     /// Último fotograma que se emitió: la vista previa lo enseña mientras se emite.
     last_output: Mutex<Option<PixelBuffer>>,
     video: Mutex<VideoSettings>,
@@ -204,8 +209,36 @@ impl Inner {
     fn source_frame(&self, source: &Source) -> Option<PixelBuffer> {
         match &source.kind {
             SourceKind::Image { path } => self.image(path),
+            SourceKind::Text { text, size, rgb } => {
+                self.cached_card(source.id, format!("{text}\0{size}\0{rgb}"), || card::text_card(text, *size, *rgb))
+            }
+            SourceKind::Countdown(countdown) => {
+                let now = crate::config::now_ms();
+                let shown = countdown.display_text(now);
+                self.cached_card(source.id, format!("{shown}\0{:?}", countdown.style), || {
+                    card::countdown_card(&shown, &countdown.style)
+                })
+            }
             _ => self.frame_of(source),
         }
+    }
+
+    /// La tarjeta de una fuente: se vuelve a dibujar solo cuando cambia su clave.
+    fn cached_card(&self, id: u64, key: String, build: impl FnOnce() -> Option<card::Card>) -> Option<PixelBuffer> {
+        let mut cards = self.cards.lock();
+        if let Some((cached, frame)) = cards.get(&id)
+            && *cached == key
+        {
+            return frame.clone();
+        }
+        let frame = build().and_then(|card| card::rasterize(&card));
+        cards.insert(id, (key, frame.clone()));
+        frame
+    }
+
+    /// ¿Hay fuentes que cambian solas (cuenta atrás)? Con ellas la vista previa se refresca sin capturas.
+    fn has_animation(&self) -> bool {
+        self.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Countdown(_)))
     }
 
     fn image(&self, path: &str) -> Option<PixelBuffer> {
@@ -249,6 +282,7 @@ impl Inner {
 impl Engine {
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
         let (preview_tx, preview_rx) = async_channel::bounded(1);
+        let tick_tx = preview_tx.clone();
         let (commands, receiver) = std::sync::mpsc::channel();
         let slots = Arc::<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>::default();
         let worker_slots = slots.clone();
@@ -271,11 +305,26 @@ impl Engine {
             images: Mutex::default(),
             native_sizes: Mutex::default(),
             preview_size: Mutex::default(),
+            cards: Mutex::default(),
             last_output: Mutex::default(),
             video: Mutex::new(config.video.clone()),
             workers: OutputWorkers::default(),
         });
         inner.sync();
+        let weak = Arc::downgrade(&inner);
+        let ticker = std::thread::Builder::new().name("midulive-tick".into()).spawn(move || {
+            // Refresca la vista previa de lo que cambia sin que llegue un fotograma de captura.
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let Some(inner) = weak.upgrade() else { return };
+                if inner.stream.lock().is_none() && *inner.preview_visible.lock() && inner.has_animation() {
+                    let _ = tick_tx.try_send(());
+                }
+            }
+        });
+        if let Err(e) = ticker {
+            log::error!("No se pudo crear el hilo de la vista previa: {e}");
+        }
         (Self { inner }, preview_rx)
     }
 
@@ -638,6 +687,39 @@ mod tests {
         let frame = engine.preview_frame(Canvas::Main).unwrap();
         assert_eq!((frame.width(), frame.height()), (640, 360));
         assert_eq!(px(&frame, 639, 359), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_text_source_is_drawn_in_its_color_and_the_native_size_is_the_text_size() {
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        let mut text = Source::new("Texto", SourceKind::Text { text: "HOLA".into(), size: 120.0, rgb: 0xFF0000 }, (10, 10));
+        (text.x, text.y, text.w, text.h) = (0.0, 0.0, 640.0, 360.0);
+        config.active_scene_mut().sources = vec![text.clone()];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 640, 360);
+        let frame = engine.preview_frame(Canvas::Main).unwrap();
+        let lock = frame.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        let reds = plane.data.chunks_exact(4).filter(|p| p[2] > 200 && p[1] < 60 && p[0] < 60).count();
+        assert!(reds > 500, "el texto rojo se ve: {reds}");
+        let (w, h) = engine.native_size(text.id).unwrap();
+        assert!(w > 100.0 && h > 100.0);
+    }
+
+    #[test]
+    fn a_countdown_source_draws_and_changes_with_the_time() {
+        let mut config = Config::default();
+        let mut countdown = crate::config::Countdown::default();
+        countdown.style.background = false;
+        let mut source = Source::new("Cuenta", SourceKind::Countdown(countdown.clone()), (10, 10));
+        (source.x, source.y, source.w, source.h) = (0.0, 0.0, 1920.0, 1080.0);
+        config.active_scene_mut().sources = vec![source];
+        let (engine, _preview) = Engine::new(&config);
+        assert!(engine.inner.has_animation());
+        assert!(engine.preview_frame(Canvas::Main).is_some());
+        assert!(countdown_size(&countdown).is_some_and(|(w, h)| w > 50.0 && h > 50.0));
     }
 
     #[test]

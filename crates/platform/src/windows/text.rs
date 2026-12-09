@@ -18,25 +18,53 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{Interface, PCWSTR, w};
 
+/// Familias que se ofrecen (todas vienen con Windows 10/11; si falta una, DirectWrite usa otra).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Family {
+    /// Segoe UI, la fuente del sistema. Sus cifras tienen ancho fijo.
+    #[default]
+    Ui,
+    /// Consolas.
+    Mono,
+    /// Redondeada (Arial Rounded MT Bold si está, si no la del sistema).
+    Rounded,
+    /// Georgia.
+    Serif,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyle {
     /// Alto de la fuente en píxeles.
     pub size: f32,
-    pub bold: bool,
+    /// Grosor, de 100 a 900 (400 normal, 700 negrita).
+    pub weight: u16,
+    pub family: Family,
     /// Color 0xRRGGBB.
     pub rgb: u32,
 }
 
-/// Fuente del sistema de Windows 10/11.
-const FAMILY: PCWSTR = w!("Segoe UI");
+impl TextStyle {
+    pub fn new(size: f32, weight: u16, rgb: u32) -> Self {
+        Self { size, weight, family: Family::Ui, rgb }
+    }
+}
+
+fn family_name(family: Family) -> PCWSTR {
+    match family {
+        Family::Ui => w!("Segoe UI"),
+        Family::Mono => w!("Consolas"),
+        Family::Rounded => w!("Arial Rounded MT Bold"),
+        Family::Serif => w!("Georgia"),
+    }
+}
 
 struct Context {
     dwrite: IDWriteFactory,
@@ -103,9 +131,9 @@ fn layout(ctx: &Context, text: &str, style: &TextStyle, max_width: Option<f32>) 
         let format = ctx
             .dwrite
             .CreateTextFormat(
-                FAMILY,
+                family_name(style.family),
                 None,
-                if style.bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL },
+                DWRITE_FONT_WEIGHT(i32::from(style.weight.clamp(100, 900))),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 style.size.max(1.0),
@@ -210,7 +238,7 @@ fn draw(ctx: &Context, layout: &IDWriteTextLayout, rgb: u32, width: u32, height:
 mod tests {
     use super::*;
 
-    const STYLE: TextStyle = TextStyle { size: 32.0, bold: true, rgb: 0xFF0000 };
+    const STYLE: TextStyle = TextStyle { size: 32.0, weight: 700, family: Family::Ui, rgb: 0xFF0000 };
 
     fn alpha_bounds(buffer: &PixelBuffer) -> (usize, usize) {
         let lock = buffer.lock_read().unwrap();
@@ -262,7 +290,7 @@ mod tests {
 
     #[test]
     fn color_emoji_keep_their_own_colors() {
-        let image = render("😀", &TextStyle { size: 64.0, bold: false, rgb: 0x0000FF }, None).unwrap();
+        let image = render("😀", &TextStyle { size: 64.0, weight: 400, ..STYLE }, None).unwrap();
         let lock = image.lock_read().unwrap();
         let yellowish = lock.plane(0).unwrap().data.chunks_exact(4).filter(|p| p[3] > 200 && p[2] > 180 && p[1] > 150 && p[0] < 100).count();
         assert!(yellowish > 200, "un emoji de color es amarillo, no del color del texto: {yellowish}");

@@ -316,7 +316,7 @@ fn paint_shadow(canvas: &mut [u8], width: usize, height: usize, layer: &Layer, b
     }
 }
 
-fn box_blur(data: &mut [f32], w: usize, h: usize, radius: usize) {
+pub(super) fn box_blur(data: &mut [f32], w: usize, h: usize, radius: usize) {
     let window = (radius * 2 + 1) as f32;
     let mut line = vec![0f32; w.max(h)];
     for y in 0..h {
