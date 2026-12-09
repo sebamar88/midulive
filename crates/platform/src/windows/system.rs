@@ -45,3 +45,22 @@ mod tests {
         }
     }
 }
+
+/// Bytes libres para el usuario en el disco que contiene `path`; `None` si no se puede saber.
+pub fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
+    let mut free = 0u64;
+    // SAFETY: `free` es una variable local y la ruta vive durante la llamada.
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(path.as_os_str()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+#[cfg(test)]
+mod disk_tests {
+    #[test]
+    fn the_temp_disk_reports_free_space() {
+        assert!(super::free_disk_bytes(&std::env::temp_dir()).is_some_and(|b| b > 0));
+        
+    }
+}

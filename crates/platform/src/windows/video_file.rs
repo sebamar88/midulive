@@ -1,7 +1,7 @@
 //! Archivos de vídeo con el Source Reader de Media Foundation: entrega los fotogramas como
 //! `PixelBuffer` BGRA y el audio como estéreo `f32` a 48 kHz, cada uno con su hora de presentación.
 
-use super::camera::{FIRST_VIDEO_STREAM, copy_frame, output_layout};
+use super::camera::{copy_frame, output_layout};
 use super::cv::PixelBuffer;
 use super::video::start_media_foundation;
 use windows::Win32::Media::MediaFoundation::{

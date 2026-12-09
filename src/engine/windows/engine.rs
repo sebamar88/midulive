@@ -137,16 +137,6 @@ fn load_image(path: &str) -> Option<PixelBuffer> {
     PixelBuffer::from_bgra(width, height, width * 4, data)
 }
 
-fn unsupported() -> anyhow::Error {
-    anyhow::anyhow!(
-        "{}",
-        tr(
-            "La emisión y la grabación todavía no están disponibles en Windows",
-            "Streaming and recording are not available on Windows yet"
-        )
-    )
-}
-
 /// Pantallas visibles de la escena, en orden de pintado.
 fn visible_displays(scene: &Scene) -> impl Iterator<Item = (&Source, CaptureKey)> {
     scene
@@ -659,16 +649,16 @@ impl Engine {
     }
 
     pub fn is_streaming(&self) -> bool {
-        self.inner.stream.lock().is_some()
+        self.inner.stream.lock().as_ref().is_some_and(Stream::is_broadcasting)
     }
 
     pub fn is_recording(&self) -> bool {
-        false
+        self.inner.stream.lock().as_ref().is_some_and(Stream::is_recording)
     }
 
     pub fn start_stream(&self, config: &Config) -> Result<()> {
         let mut slot = self.inner.stream.lock();
-        if slot.is_some() {
+        if slot.as_ref().is_some_and(Stream::is_broadcasting) {
             return Ok(());
         }
         let destinations: Vec<_> = config
@@ -698,9 +688,14 @@ impl Engine {
                 "On Windows only the main canvas can be streamed for now.",
             ));
         }
-        let weak = Arc::downgrade(&self.inner);
-        let source: stream::FrameSource = Arc::new(move || weak.upgrade()?.output_frame());
-        let stream = Stream::start(config, &main, &self.inner.mixer, self.inner.workers.clone(), source)?;
+        // Si ya se está grabando, se emite con el mismo codificador.
+        if let Some(stream) = slot.as_ref() {
+            for dest in &main {
+                stream.add(dest);
+            }
+            return Ok(());
+        }
+        let stream = self.open_stream(config, &main)?;
         log::info!(
             "Emisión iniciada: {} · {}×{}@{} · {} {} kbps · audio {} kbps",
             main.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -710,6 +705,12 @@ impl Engine {
         );
         *slot = Some(stream);
         Ok(())
+    }
+
+    fn open_stream(&self, config: &Config, destinations: &[Destination]) -> Result<Stream> {
+        let weak = Arc::downgrade(&self.inner);
+        let source: stream::FrameSource = Arc::new(move || weak.upgrade()?.output_frame());
+        Stream::start(config, destinations, &self.inner.mixer, self.inner.workers.clone(), source)
     }
 
     pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
@@ -732,7 +733,7 @@ impl Engine {
     pub fn remove_destination(&self, id: u64) {
         let emptied = self.inner.stream.lock().as_ref().is_some_and(|stream| stream.remove(id));
         if emptied {
-            self.stop_stream();
+            self.close_stream();
         }
     }
 
@@ -740,19 +741,44 @@ impl Engine {
         self.inner.stream.lock().as_ref().is_some_and(|stream| stream.resync(&self.inner.mixer))
     }
 
-    pub fn stop_stream(&self) {
+    /// Cierra el codificador y todo lo que cuelga de él.
+    fn close_stream(&self) {
         let Some(stream) = self.inner.stream.lock().take() else { return };
         let started = stream.started();
         stream.stop(&self.inner.mixer);
         log::info!("Emisión detenida tras {} s", started.elapsed().as_secs());
     }
 
-    pub fn start_record(&self, _config: &Config) -> Result<PathBuf> {
-        bail!(unsupported())
+    /// Deja de emitir; si se está grabando, la grabación sigue.
+    pub fn stop_stream(&self) {
+        let idle = self.inner.stream.lock().as_ref().is_some_and(Stream::stop_broadcast);
+        if idle {
+            self.close_stream();
+        }
+    }
+
+    /// Graba el lienzo principal en MP4. Comparte codificador con la emisión.
+    pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
+        let mut slot = self.inner.stream.lock();
+        if slot.is_none() {
+            *slot = Some(self.open_stream(config, &[])?);
+        }
+        let stream = slot.as_ref().expect("creado arriba");
+        let result = stream.start_recording(&config.output.record_dir);
+        if result.is_err() && !stream.is_broadcasting() {
+            drop(slot);
+            self.close_stream();
+        }
+        result
     }
 
     pub fn stop_record(&self) -> Option<PathBuf> {
-        None
+        let stopped = self.inner.stream.lock().as_ref().and_then(Stream::stop_recording);
+        let (path, idle) = stopped?;
+        if idle {
+            self.close_stream();
+        }
+        Some(path)
     }
 
     pub fn levels(&self) -> Levels {
@@ -770,7 +796,7 @@ impl Engine {
     pub fn stats(&self) -> Stats {
         let mut stats = Stats::default();
         if let Some(stream) = self.inner.stream.lock().as_ref() {
-            stats.streaming = true;
+            stats.streaming = stream.is_broadcasting();
             stats.stream_secs = stream.started().elapsed().as_secs();
             stream.fill_stats(&mut stats, Canvas::Main);
         }
@@ -782,7 +808,9 @@ impl Engine {
     }
 
     pub fn shutdown(&self) {
+        self.stop_record();
         self.stop_stream();
+        self.close_stream();
         let mut sessions = self.inner.audio.lock();
         drop((sessions.mic.take(), sessions.system.take()));
         drop(sessions);
@@ -808,12 +836,47 @@ mod tests {
     }
 
     #[test]
-    fn streaming_needs_a_destination_and_recording_is_unsupported() {
+    fn streaming_needs_a_destination() {
         let config = Config::default();
         let (engine, _preview) = Engine::new(&config);
         assert!(engine.start_stream(&config).is_err());
-        assert!(engine.start_record(&config).is_err());
         assert!(!engine.is_streaming() && !engine.is_recording());
+    }
+
+    #[test]
+    fn recording_writes_a_playable_mp4_and_stopping_twice_is_harmless() {
+        let dir = std::env::temp_dir().join(format!("midulive-record-{}", std::process::id()));
+        let mut config = Config::default();
+        config.video.width = 320;
+        config.video.height = 180;
+        config.video.fps = 30;
+        config.output.record_dir = dir.to_string_lossy().into_owned();
+        let mut color = Source::new("Color", SourceKind::Color { rgb: 0xFF0000 }, (320, 180));
+        (color.x, color.y, color.w, color.h) = (0.0, 0.0, 320.0, 180.0);
+        config.active_scene_mut().sources = vec![color];
+        let (engine, _preview) = Engine::new(&config);
+        let path = engine.start_record(&config).expect("empezar a grabar");
+        assert!(engine.is_recording() && !engine.is_streaming());
+        assert_eq!(engine.start_record(&config).unwrap(), path, "grabar dos veces no abre otro archivo");
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        assert_eq!(engine.stop_record(), Some(path.clone()));
+        assert!(!engine.is_recording());
+        assert_eq!(engine.stop_record(), None);
+        engine.wait_for_outputs();
+        let probe = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_name,codec_type,width,height", "-of", "csv=p=0"])
+            .arg(&path)
+            .output();
+        if let Ok(probe) = probe {
+            let text = String::from_utf8_lossy(&probe.stdout).into_owned();
+            assert!(text.contains("h264,video,320,180"), "vídeo H.264 a 320×180: {text} {}", String::from_utf8_lossy(&probe.stderr));
+            assert!(text.contains("aac,audio"), "con audio AAC: {text}");
+            let frames = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path).args(["-f", "null", "-"]).output().unwrap();
+            assert!(frames.stderr.is_empty(), "se decodifica entero sin errores: {}", String::from_utf8_lossy(&frames.stderr));
+        }
+        assert!(std::fs::metadata(&path).is_ok_and(|m| m.len() > 5_000));
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn write_png(name: &str, rgba: [u8; 4]) -> String {

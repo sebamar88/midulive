@@ -24,7 +24,6 @@ pub mod gpu;
 #[cfg(target_os = "macos")]
 pub mod media;
 pub mod output;
-#[cfg(target_os = "macos")]
 pub mod recorder;
 pub mod rtmp;
 pub mod stats;

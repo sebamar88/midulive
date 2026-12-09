@@ -8,12 +8,14 @@ use crate::engine::audio::Mixer;
 use crate::engine::flv::{self, MediaPacket, StreamInfo};
 use crate::engine::keyframe::{KeyframeNeed, KeyframeRequester};
 use crate::engine::output::{BroadcastOptions, Broadcaster, Headers, OutputWorkers};
+use crate::engine::recorder::Recorder;
 use crate::engine::stats::{CanvasBitrate, DestStats, Stats};
 use crate::engine::sys::{PixelBuffer, video_ticks};
 use crate::i18n::tr;
 use anyhow::{Result, anyhow};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use platform::video::{EncoderConfig, H264Encoder, Profile};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -22,16 +24,25 @@ use std::time::{Duration, Instant};
 /// De dónde sale el fotograma de cada tick.
 pub type FrameSource = Arc<dyn Fn() -> Option<PixelBuffer> + Send + Sync>;
 
-/// Reparte los paquetes a los destinos. Lo comparten el hilo de vídeo y el del audio.
+/// Reparte los paquetes a los destinos y a la grabación. Lo comparten el hilo de vídeo y el del audio.
 #[derive(Default)]
 struct Sink {
     broadcaster: RwLock<Option<Broadcaster>>,
+    recorder: RwLock<Option<Recorder>>,
+    /// Las últimas cabeceras: las necesita un destino o una grabación que empiece más tarde.
+    headers: Mutex<Headers>,
 }
 
 impl Sink {
     fn push(&self, pkt: &MediaPacket) {
+        if pkt.header {
+            self.headers.lock().update(pkt);
+        }
         if let Some(b) = self.broadcaster.read().as_ref() {
             b.push(pkt);
+        }
+        if let Some(r) = self.recorder.read().as_ref() {
+            r.push(pkt);
         }
     }
 }
@@ -46,6 +57,10 @@ struct Counters {
 
 pub struct Stream {
     sink: Arc<Sink>,
+    workers: OutputWorkers,
+    options: BroadcastOptions,
+    info: StreamInfo,
+    keyframe: KeyframeRequester,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     counters: Arc<Counters>,
@@ -73,7 +88,11 @@ impl Stream {
         let video = &config.video;
         let out = &config.output;
         // Los destinos limitan el bitrate de todos (como en macOS).
-        let kbps = config.stream_bitrate(crate::config::Canvas::Main);
+        let kbps = if destinations.is_empty() {
+            config.canvas_bitrate(crate::config::Canvas::Main)
+        } else {
+            config.stream_bitrate(crate::config::Canvas::Main)
+        };
         if out.encoder.is_hevc() {
             log::warn!("HEVC no está disponible en Windows todavía: se emite en H.264");
         }
@@ -109,8 +128,11 @@ impl Stream {
             hevc: false,
         };
         let headers = Headers { metadata: Some(flv::metadata_packet(&info)), ..Headers::default() };
-        *sink.broadcaster.write() =
-            Some(Broadcaster::start(workers.clone(), destinations, options, headers, keyframe.clone()));
+        *sink.headers.lock() = headers.clone();
+        if !destinations.is_empty() {
+            *sink.broadcaster.write() =
+                Some(Broadcaster::start(workers.clone(), destinations, options, headers, keyframe.clone()));
+        }
 
         // El audio da el reloj de la sesión; el vídeo cuenta desde el mismo instante.
         let audio_sink = sink.clone();
@@ -147,22 +169,72 @@ impl Stream {
             .name("midulive-video".into())
             .spawn(move || worker.run())
             .map_err(|e| anyhow!("{e}"))?;
-        Ok(Self { sink, stop, thread: Some(thread), counters, started, hardware })
+        Ok(Self { sink, workers, options, info, keyframe, stop, thread: Some(thread), counters, started, hardware })
     }
 
-    /// Suma un destino en pleno directo.
+    /// Hay destinos recibiendo.
+    pub fn is_broadcasting(&self) -> bool {
+        self.sink.broadcaster.read().is_some()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.sink.recorder.read().is_some()
+    }
+
+    /// Suma un destino, también en pleno directo o con solo una grabación en marcha.
     pub fn add(&self, dest: &Destination) {
-        if let Some(b) = self.sink.broadcaster.write().as_mut() {
-            b.add(dest);
-        }
+        let mut guard = self.sink.broadcaster.write();
+        let headers = self.sink.headers.lock().clone();
+        let broadcaster = guard.get_or_insert_with(|| {
+            Broadcaster::start(self.workers.clone(), &[], self.options, headers.clone(), self.keyframe.clone())
+        });
+        broadcaster.add(dest);
+        broadcaster.adopt_headers(&headers);
     }
 
-    /// Quita un destino. `true` si ya no queda ninguno.
+    /// Quita un destino. `true` si ya no queda nada que hacer (ni destinos ni grabación).
     pub fn remove(&self, id: u64) -> bool {
         let mut guard = self.sink.broadcaster.write();
-        let Some(b) = guard.as_mut() else { return true };
-        b.remove(id);
-        b.is_empty()
+        if let Some(b) = guard.as_mut() {
+            b.remove(id);
+            if b.is_empty()
+                && let Some(b) = guard.take()
+            {
+                b.stop();
+            }
+        }
+        guard.is_none() && !self.is_recording()
+    }
+
+    /// Deja de emitir a todos los destinos. `true` si no queda ni grabación.
+    pub fn stop_broadcast(&self) -> bool {
+        if let Some(b) = self.sink.broadcaster.write().take() {
+            b.stop();
+        }
+        !self.is_recording()
+    }
+
+    /// Empieza a grabar un MP4 en `dir` con el mismo vídeo y audio que se emite.
+    pub fn start_recording(&self, dir: &str) -> Result<PathBuf> {
+        let mut guard = self.sink.recorder.write();
+        if let Some(recorder) = guard.as_ref() {
+            return Ok(recorder.path.clone());
+        }
+        let headers = self.sink.headers.lock().clone();
+        let recorder = Recorder::start(dir, self.info.clone(), headers, self.keyframe.clone(), &self.workers)?;
+        let path = recorder.path.clone();
+        *guard = Some(recorder);
+        drop(guard);
+        // El MP4 empieza en un keyframe.
+        (self.keyframe)(None, KeyframeNeed::Now);
+        Ok(path)
+    }
+
+    /// Cierra la grabación. Devuelve el archivo y si ya no queda nada en marcha.
+    pub fn stop_recording(&self) -> Option<(PathBuf, bool)> {
+        // Al soltar el grabador se cierra su canal y su hilo remata el archivo.
+        let recorder = self.sink.recorder.write().take()?;
+        Some((recorder.path.clone(), !self.is_broadcasting()))
     }
 
     pub fn resync(&self, mixer: &Mixer) -> bool {
@@ -213,6 +285,7 @@ impl Stream {
         if let Some(b) = self.sink.broadcaster.write().take() {
             b.stop();
         }
+        self.sink.recorder.write().take();
     }
 }
 
