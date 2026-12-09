@@ -42,14 +42,9 @@ pub fn request_screen_permission() -> bool {
 
 /// Pantallas y ventanas capturables.
 pub fn list_shareable() -> ShareableContent {
-    let (primary_w, primary_h) = platform::cg::main_display_size();
-    let displays = platform::cg::active_displays()
+    let displays = platform::cg::displays()
         .into_iter()
-        .map(|id| {
-            // Solo se conoce el tamaño de la principal; las demás se quedan sin él.
-            let (width, height) = if id == main_display_id() { (primary_w, primary_h) } else { (0, 0) };
-            DisplayInfo { id, uuid: platform::cg::display_uuid(id), width, height }
-        })
+        .map(|d| DisplayInfo { id: d.id, uuid: platform::cg::display_uuid(d.id), width: d.width, height: d.height })
         .collect();
     let own = std::process::id();
     let windows = platform::cg::windows()
@@ -61,11 +56,11 @@ pub fn list_shareable() -> ShareableContent {
 }
 
 pub fn display_names() -> HashMap<u32, String> {
-    platform::cg::active_displays().into_iter().map(|id| (id, format!("Display {id}"))).collect()
+    platform::cg::active_displays().into_iter().enumerate().map(|(i, id)| (id, format!("Display {}", i + 1))).collect()
 }
 
 pub fn main_display_id() -> u32 {
-    1
+    platform::cg::main_display_id()
 }
 
 pub fn list_cameras() -> Vec<DeviceInfo> {

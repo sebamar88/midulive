@@ -9,16 +9,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::PWSTR;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows::core::BOOL;
 
 /// `MONITORINFOF_PRIMARY` de winuser.h.
 const MONITORINFOF_PRIMARY: u32 = 1;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Display {
-    /// 1, 2, 3… según el orden en que Windows enumera las pantallas.
+    /// Derivado del nombre del dispositivo (`\\.\DISPLAY2`), no del orden de enumeración: al conectar o
+    /// quitar otra pantalla no pasa a ser otra.
     pub id: u32,
+    /// Nombre del dispositivo, p. ej. `\\.\DISPLAY2`.
+    pub device: String,
     pub handle: HMONITOR,
     pub width: u32,
     pub height: u32,
@@ -34,19 +37,29 @@ unsafe extern "system" fn collect(monitor: HMONITOR, _dc: HDC, _rect: *mut RECT,
     // SAFETY: `data` es el puntero a `Vec<Display>` que `displays` pasa a `EnumDisplayMonitors`
     // y que sigue vivo durante toda la enumeración.
     let list = unsafe { &mut *(data.0 as *mut Vec<Display>) };
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: `info` es local, con `cbSize` correcto.
-    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        let rc = info.rcMonitor;
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` es local, con `cbSize` del tamaño de la estructura ampliada.
+    if unsafe { GetMonitorInfoW(monitor, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }.as_bool() {
+        let rc = info.monitorInfo.rcMonitor;
+        let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+        let device = String::from_utf16_lossy(&info.szDevice[..len]);
         list.push(Display {
-            id: list.len() as u32 + 1,
+            id: stable_id(&device),
+            device,
             handle: monitor,
             width: (rc.right - rc.left).max(0) as u32,
             height: (rc.bottom - rc.top).max(0) as u32,
-            primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         });
     }
     TRUE
+}
+
+/// FNV-1a del nombre del dispositivo; nunca 0.
+fn stable_id(device: &str) -> u32 {
+    let hash = device.to_lowercase().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    hash.max(1)
 }
 
 /// Pantallas activas, con la principal marcada.
@@ -79,7 +92,8 @@ pub fn main_display_size() -> (u32, u32) {
 
 /// Identificador estable de la pantalla `id` para guardarlo en la configuración.
 pub fn display_uuid(id: u32) -> String {
-    format!("display-{id}")
+    let device = displays().into_iter().find(|d| d.id == id).map(|d| d.device);
+    format!("display-{}", device.unwrap_or_else(|| id.to_string()))
 }
 
 #[cfg(test)]
@@ -93,6 +107,16 @@ mod tests {
     #[test]
     fn at_least_one_display() {
         assert!(!super::active_displays().is_empty());
+    }
+
+    #[test]
+    fn ids_come_from_the_device_name_not_the_order() {
+        let list = super::displays();
+        for d in &list {
+            assert_eq!(d.id, super::stable_id(&d.device));
+            assert_eq!(super::display_uuid(d.id), format!("display-{}", d.device));
+        }
+        assert_ne!(super::stable_id("\\\\.\\DISPLAY1"), super::stable_id("\\\\.\\DISPLAY2"));
     }
 
     #[test]
