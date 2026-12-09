@@ -374,7 +374,10 @@ impl H264Encoder {
             ));
         }
         let mut nv12 = std::mem::take(&mut self.nv12);
-        bgra_to_nv12(frame, &mut nv12)?;
+        // En la GPU si se puede; si no, en CPU.
+        if !super::render::to_nv12(frame, &mut nv12) {
+            bgra_to_nv12(frame, &mut nv12)?;
+        }
         let result = self.submit(&nv12, pts_ms);
         self.nv12 = nv12;
         result

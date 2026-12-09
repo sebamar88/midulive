@@ -22,11 +22,30 @@ Also watch for:
 - Hardware MFTs that need `MFT_MESSAGE_SET_D3D_MANAGER` before they accept input. If the encoder opens but yields no frames, this is the first suspect.
 - AAC delay: `aac.rs` assumes a fixed 2112-sample delay. Measure real audio/video offset with a clap test (about 20 ms of drift is possible).
 
-## CPU cost
+## GPU compositing
 
-Benchmark: `cargo test --release cpu_cost -- --ignored --nocapture` (records 1080p60 for 15 s and prints the process CPU).
+Captured frames stay in a D3D11 texture (`platform::gpu`), layers are drawn by a pixel shader (`platform::render`), and BGRA to NV12 conversion also runs on the GPU. Only the NV12 frame (3 MB at 1080p) comes back to memory for the encoder. The CPU compositor (`compose::render_cpu`) is still the fallback and the reference in tests. Text, chat, alerts, video files, camera and web frames are made on the CPU and uploaded once per frame.
 
-Reference result before any GPU work, on a Ryzen 7 9800X3D (16 threads), 2560x1440 capture, hardware encoder: about 190 % of one core with only the screen, 206 % with text and countdown sources. Run it on a 4-core laptop and on a machine with a 4K monitor, and compare with OBS on the same scene.
+Checks that need other machines:
+
+- The shared device is created on the default adapter (`D3D11CreateDevice` with no adapter). On a laptop with an iGPU and a dGPU, Windows may pick the iGPU while the game and the monitor use the dGPU: look for high CPU, a black capture, or `Captura de pantalla: no se pudo copiar el fotograma` in the log.
+- No hardware D3D11 device (VM, remote desktop session, very old PC): the code falls back to the WARP software adapter, logged as `Sin GPU de hardware para D3D11`. Check the app still starts, composes and encodes with software.
+- Device removal (driver update or crash, TDR, GPU unplugged on a laptop dock): the shared device is never recreated, so the picture would freeze until the app restarts. Test by disabling the GPU in Device Manager while streaming. Needs a device-lost handler.
+- Intel and AMD iGPUs: the parity tests `the_gpu_compositor_matches_the_cpu_one` and `nv12_from_the_gpu_matches_the_cpu_conversion` pass on NVIDIA. Run them on AMD and Intel (small differences in filtering or `erf` precision could exceed the tolerances).
+- 4K and larger canvases: `render` rejects anything above 16384 px; check 3840x2160 at 60 fps.
+- Memory: every captured frame is a new 14 MB texture at 1440p. Watch GPU memory in Task Manager during a long stream.
+- Zero-copy to the encoder (passing the NV12 texture to the MFT with `IMFDXGIDeviceManager`) is not done: the frame is read back and copied into a memory sample. It costs about 9 % of one core at 1080p60 on the development machine.
+- `frame_health` (called by the UI) reads a whole captured frame back to sample a few pixels. It is cheap at the UI refresh rate but wasteful: a sampled read would be better.
+
+Benchmark: `cargo test --release cpu_cost -- --ignored --nocapture` records 1080p60 for 15 s and prints the process CPU. Results on a Ryzen 7 9800X3D (16 threads), RTX 4080 SUPER, 2560x1440 capture, hardware encoder:
+
+| Stage | Screen only | With text and countdown |
+|---|---|---|
+| CPU compositor (before) | 191 % of a core | 206 % |
+| GPU capture and compositor | 43 % | 36 % |
+| Plus GPU NV12 conversion | 9 % | 10 % |
+
+Run it on a 4-core laptop and on a 4K monitor, and compare with OBS on the same scene. The benchmark has no UI, so the preview is not rendered; with the app open the preview adds one render and a small readback.
 
 ## Capture
 
@@ -79,4 +98,4 @@ Not bugs to hunt, but behaviour that differs from macOS: scene transitions, back
 
 ## Deferred minor findings from the final review
 
-Recovery keyframes are forced as IDR frames. The video file source ends at the first stream that ends. COM is initialised as a side effect in `video.rs` and `aac.rs`. A `Lane` has no `Drop`. Removing the last Twitch destination blocks the UI for up to 500 ms. Frame identity is an `Arc` address. The D2D text context is not recreated after a device loss. A GPU compositor, when it lands, adds its own entries below.
+Recovery keyframes are forced as IDR frames. The video file source ends at the first stream that ends. COM is initialised as a side effect in `video.rs` and `aac.rs`. A `Lane` has no `Drop`. Removing the last Twitch destination blocks the UI for up to 500 ms. Frame identity is an `Arc` address. The D2D text context is not recreated after a device loss.

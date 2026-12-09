@@ -4,16 +4,18 @@
 
 use super::cv::PixelBuffer;
 use super::gpu::{self, Gpu, GpuImage};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-    D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+    D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_STAGING, D3D11_BIND_RENDER_TARGET, ID3D11RenderTargetView, ID3D11Texture2D, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
     D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
     ID3D11BlendState, ID3D11Buffer, ID3D11PixelShader, ID3D11RasterizerState, ID3D11SamplerState, ID3D11VertexShader,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::s;
 
 /// Forma a la que se recorta una capa (px de lienzo).
@@ -134,6 +136,23 @@ float erf_approx(float x) {
     return s * y;
 }
 
+// BGRA → NV12 (BT.709, rango limitado), con los mismos coeficientes enteros que el convertidor de CPU.
+float ps_y(VSOut i) : SV_Target {
+    float2 uv = i.pos.xy / canvas.xy;
+    float3 c = tex.Sample(samp, uv).rgb * 255.0;
+    return (16.0 + dot(c, float3(47.0, 157.0, 16.0)) / 256.0) / 255.0;
+}
+
+float2 ps_uv(VSOut i) : SV_Target {
+    // Con la salida a media resolución, el punto central de cada texel cae justo entre cuatro píxeles
+    // de origen: el filtro bilineal da su media.
+    float2 uv = i.pos.xy / canvas.xy;
+    float3 c = tex.Sample(samp, uv).rgb * 255.0;
+    float u = dot(c, float3(-26.0, -87.0, 112.0)) / 256.0 + 128.0;
+    float v = dot(c, float3(112.0, -102.0, -10.0)) / 256.0 + 128.0;
+    return float2(u, v) / 255.0;
+}
+
 float4 ps(VSOut i) : SV_Target {
     float2 p = i.pos.xy;
     float opacity = misc.x;
@@ -166,6 +185,9 @@ float4 ps(VSOut i) : SV_Target {
 struct Pipeline {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
+    pixel_y: ID3D11PixelShader,
+    pixel_uv: ID3D11PixelShader,
+    opaque: ID3D11BlendState,
     blend: ID3D11BlendState,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
@@ -206,6 +228,9 @@ fn build(gpu: &Gpu) -> Option<Pipeline> {
     };
     let vs = blob_bytes(&compile(s!("vs"), s!("vs_5_0"))?);
     let ps = blob_bytes(&compile(s!("ps"), s!("ps_5_0"))?);
+    let ps_y = blob_bytes(&compile(s!("ps_y"), s!("ps_5_0"))?);
+    let ps_uv = blob_bytes(&compile(s!("ps_uv"), s!("ps_5_0"))?);
+    let (mut pixel_y, mut pixel_uv, mut opaque) = (None, None, None);
     let (mut vertex, mut pixel, mut blend, mut sampler, mut rasterizer, mut params) = (None, None, None, None, None, None);
     let mut blend_desc = D3D11_BLEND_DESC::default();
     blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -239,12 +264,17 @@ fn build(gpu: &Gpu) -> Option<Pipeline> {
     unsafe {
         device.CreateVertexShader(&vs, None, Some(&mut vertex)).ok()?;
         device.CreatePixelShader(&ps, None, Some(&mut pixel)).ok()?;
+        device.CreatePixelShader(&ps_y, None, Some(&mut pixel_y)).ok()?;
+        device.CreatePixelShader(&ps_uv, None, Some(&mut pixel_uv)).ok()?;
+        let mut opaque_desc = D3D11_BLEND_DESC::default();
+        opaque_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        device.CreateBlendState(&opaque_desc, Some(&mut opaque)).ok()?;
         device.CreateBlendState(&blend_desc, Some(&mut blend)).ok()?;
         device.CreateSamplerState(&sampler_desc, Some(&mut sampler)).ok()?;
         device.CreateRasterizerState(&raster_desc, Some(&mut rasterizer)).ok()?;
         device.CreateBuffer(&buffer_desc, None, Some(&mut params)).ok()?;
     }
-    Some(Pipeline { vertex: vertex?, pixel: pixel?, blend: blend?, sampler: sampler?, rasterizer: rasterizer?, params: params? })
+    Some(Pipeline { vertex: vertex?, pixel: pixel?, pixel_y: pixel_y?, pixel_uv: pixel_uv?, opaque: opaque?, blend: blend?, sampler: sampler?, rasterizer: rasterizer?, params: params? })
 }
 
 #[repr(C)]
@@ -367,4 +397,157 @@ pub fn render(layers: &[Layer], width: usize, height: usize, background: u32) ->
         }
     });
     Some(PixelBuffer::from_gpu(target))
+}
+
+/// Planos NV12 de un tamaño: destinos de render y texturas de lectura, que se reutilizan.
+struct Planes {
+    y: ID3D11Texture2D,
+    uv: ID3D11Texture2D,
+    y_view: ID3D11RenderTargetView,
+    uv_view: ID3D11RenderTargetView,
+    y_staging: ID3D11Texture2D,
+    uv_staging: ID3D11Texture2D,
+}
+
+// SAFETY: texturas D3D11 que solo se usan con el cerrojo del contexto de `Gpu` puesto.
+unsafe impl Send for Planes {}
+
+fn planes(gpu: &Gpu, width: usize, height: usize) -> Option<Planes> {
+    let make = |w: usize, h: usize, format, usage, bind: u32, cpu: u32| -> Option<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w as u32,
+            Height: h as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            ..Default::default()
+        };
+        let mut texture = None;
+        // SAFETY: `desc` es válido y `texture` recibe la textura nueva.
+        unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut texture)).ok()? };
+        texture
+    };
+    let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+    let read = D3D11_CPU_ACCESS_READ.0 as u32;
+    let y = make(width, height, DXGI_FORMAT_R8_UNORM, D3D11_USAGE_DEFAULT, bind, 0)?;
+    let uv = make(width / 2, height / 2, DXGI_FORMAT_R8G8_UNORM, D3D11_USAGE_DEFAULT, bind, 0)?;
+    let (mut y_view, mut uv_view) = (None, None);
+    // SAFETY: ambas texturas tienen `BIND_RENDER_TARGET`.
+    unsafe {
+        gpu.device().CreateRenderTargetView(&y, None, Some(&mut y_view)).ok()?;
+        gpu.device().CreateRenderTargetView(&uv, None, Some(&mut uv_view)).ok()?;
+    }
+    Some(Planes {
+        y_staging: make(width, height, DXGI_FORMAT_R8_UNORM, D3D11_USAGE_STAGING, 0, read)?,
+        uv_staging: make(width / 2, height / 2, DXGI_FORMAT_R8G8_UNORM, D3D11_USAGE_STAGING, 0, read)?,
+        y,
+        uv,
+        y_view: y_view?,
+        uv_view: uv_view?,
+    })
+}
+
+/// Convierte `frame` a NV12 (plano Y y después el UV entrelazado, sin relleno) en la GPU y baja el
+/// resultado a `out`. `false` si no hay GPU o el tamaño no es par: se usa entonces la conversión de CPU.
+pub fn to_nv12(frame: &PixelBuffer, out: &mut Vec<u8>) -> bool {
+    let (width, height) = (frame.width(), frame.height());
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return false;
+    }
+    let Some(gpu) = gpu::get() else { return false };
+    let (Some(pipeline), Some(source)) = (pipeline(gpu), frame.gpu_texture(gpu)) else { return false };
+    let Some(view) = source.view(gpu) else { return false };
+    static PLANES: Mutex<Option<((usize, usize), Planes)>> = Mutex::new(None);
+    let mut cache = PLANES.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|(size, _)| *size != (width, height)) {
+        let Some(new) = planes(gpu, width, height) else { return false };
+        *cache = Some(((width, height), new));
+    }
+    let planes = &cache.as_ref().expect("creado arriba").1;
+    out.clear();
+    out.resize(width * height * 3 / 2, 0);
+    gpu.with_context(|context| {
+        // SAFETY: todos los objetos son del dispositivo de `gpu`; el contexto está en exclusiva y los
+        // mapeos se liberan antes de salir, leyendo solo dentro de los límites que da `RowPitch`.
+        unsafe {
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            context.VSSetShader(&pipeline.vertex, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(pipeline.params.clone())]));
+            context.PSSetConstantBuffers(0, Some(&[Some(pipeline.params.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(pipeline.sampler.clone())]));
+            context.PSSetShaderResources(0, Some(&[Some(view)]));
+            context.RSSetState(&pipeline.rasterizer);
+            context.OMSetBlendState(&pipeline.opaque, Some(&[0.0; 4]), 0xFFFF_FFFF);
+            let passes = [
+                (&planes.y_view, &pipeline.pixel_y, width, height),
+                (&planes.uv_view, &pipeline.pixel_uv, width / 2, height / 2),
+            ];
+            for (target, shader, w, h) in passes {
+                let params = Params {
+                    quad: [0.0, 0.0, w as f32, h as f32],
+                    layer: [0.0, 0.0, w as f32, h as f32],
+                    canvas: [w as f32, h as f32, 0.0, 0.0],
+                    ..Default::default()
+                };
+                context.UpdateSubresource(&pipeline.params, 0, None, (&params as *const Params).cast(), 0, 0);
+                context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+                context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
+                context.PSSetShader(shader, None);
+                context.Draw(4, 0);
+            }
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(None, None);
+            let (luma, chroma) = out.split_at_mut(width * height);
+            let copies: [(&ID3D11Texture2D, &ID3D11Texture2D, usize, usize, &mut [u8]); 2] = [
+                (&planes.y_staging, &planes.y, width, height, luma),
+                (&planes.uv_staging, &planes.uv, width, height / 2, chroma),
+            ];
+            for (staging, texture, row, rows, dst) in copies {
+                context.CopyResource(staging, texture);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_err() {
+                    return false;
+                }
+                let pitch = mapped.RowPitch as usize;
+                for y in 0..rows {
+                    let src = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * pitch), row);
+                    dst[y * row..(y + 1) * row].copy_from_slice(src);
+                }
+                context.Unmap(staging, 0);
+            }
+            true
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nv12_from_the_gpu_matches_the_cpu_conversion() {
+        if gpu::get().is_none_or(|g| g.software) {
+            return;
+        }
+        let (w, h) = (64usize, 48usize);
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&[(x * 4) as u8, (y * 5) as u8, ((x ^ y) * 3) as u8, 255]);
+            }
+        }
+        let frame = PixelBuffer::from_bgra(w, h, w * 4, data).unwrap();
+        let (mut gpu_out, mut cpu_out) = (Vec::new(), Vec::new());
+        assert!(to_nv12(&frame, &mut gpu_out));
+        super::super::video::bgra_to_nv12(&frame, &mut cpu_out).unwrap();
+        assert_eq!(gpu_out.len(), cpu_out.len());
+        let worst = gpu_out.iter().zip(&cpu_out).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        let mean = gpu_out.iter().zip(&cpu_out).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>() as f64 / gpu_out.len() as f64;
+        println!("NV12 GPU frente a CPU: peor {worst}, media {mean:.3}");
+        assert!(worst <= 3 && mean < 0.7, "peor {worst}, media {mean}");
+    }
 }
