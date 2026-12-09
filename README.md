@@ -55,6 +55,8 @@ Video never touches the CPU: capture, compositing (Metal), preview and hardware 
 
 Requires macOS 14 or later on Apple Silicon.
 
+**Windows (preview):** download `Midulive-…-windows-x64.zip`, unzip it and run `Midulive.exe`. It is not code-signed, so SmartScreen asks for confirmation the first time (**More info → Run anyway**). Requires Windows 10 or later. Still missing compared with macOS: web sources, scene transitions, background removal, HEVC and Twitch-only alerts in the stream.
+
 ## Build from source
 
 ```sh

@@ -302,9 +302,18 @@ struct VideoLoop {
     started: Instant,
 }
 
+/// Marca de tiempo en ms que nunca repite ni retrocede: tras un tirón del sistema dos
+/// fotogramas pueden caer en el mismo milisegundo y el MP4/FLV exige DTS crecientes.
+fn strictly_increasing(last: &mut Option<u64>, now_ms: u64) -> u64 {
+    let ms = last.map_or(now_ms, |l| now_ms.max(l + 1));
+    *last = Some(ms);
+    ms
+}
+
 impl VideoLoop {
     fn run(mut self) {
         let mut last_tick = None;
+        let mut last_pts = None;
         let mut sent_header = false;
         while !self.stop.load(Ordering::Relaxed) {
             let (index, _, next) = video_ticks(Instant::now(), self.fps);
@@ -320,7 +329,7 @@ impl VideoLoop {
             if self.keyframe.swap(false, Ordering::Relaxed) {
                 self.encoder.request_keyframe();
             }
-            let pts_ms = Instant::now().saturating_duration_since(self.started).as_millis() as u64;
+            let pts_ms = strictly_increasing(&mut last_pts, Instant::now().saturating_duration_since(self.started).as_millis() as u64);
             match self.encoder.encode(&frame, pts_ms) {
                 Ok(frames) => self.emit(frames, &mut sent_header),
                 Err(e) => {
@@ -358,5 +367,17 @@ impl VideoLoop {
                 self.sink.push(&packet);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strictly_increasing;
+
+    #[test]
+    fn timestamps_never_repeat_or_go_back() {
+        let mut last = None;
+        let out: Vec<u64> = [10, 10, 11, 9, 50].into_iter().map(|t| strictly_increasing(&mut last, t)).collect();
+        assert_eq!(out, [10, 11, 12, 13, 50]);
     }
 }

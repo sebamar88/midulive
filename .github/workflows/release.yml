@@ -2,7 +2,8 @@ name: Release
 
 # Cada commit «chore(release): vX.Y.Z» que llega a main (lo crea scripts/release.sh)
 # publica esa versión: compila la app, crea la etiqueta vX.Y.Z y la release con el
-# zip, su SHA-256 y las notas de los commits desde la versión anterior.
+# zip, su SHA-256 y las notas de los commits desde la versión anterior. Después, un
+# trabajo de Windows añade Midulive-X.Y.Z-windows-x64.zip a esa misma release.
 on:
   push:
     branches: [main]
@@ -60,3 +61,31 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Midulive $VERSION" \
             --notes-file dist/release-notes.md
+
+  # El zip de Windows se sube a la release que acaba de crear el trabajo de macOS.
+  windows:
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and package
+        env:
+          MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
+        run: ./scripts/package.ps1
+
+      - name: Upload to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          zip="dist/Midulive-$version-windows-x64.zip"
+          gh release upload "v$version" "$zip" "$zip.sha256"
