@@ -3,7 +3,7 @@
 //! destinos RTMP. Un solo lienzo (el principal) y sin composición: ver `Engine::preview_frame`.
 
 use super::scale;
-use crate::config::{Config, Destination, EncoderKind, H264Profile, RateControl};
+use crate::config::{Config, Destination, EncoderKind, H264Profile, Platform, RateControl};
 use crate::engine::audio::Mixer;
 use crate::engine::flv::{self, MediaPacket, StreamInfo};
 use crate::engine::keyframe::{KeyframeNeed, KeyframeRequester};
@@ -55,17 +55,42 @@ struct Counters {
     kbps_target: AtomicU32,
 }
 
-pub struct Stream {
+/// Un codificador de vídeo con su hilo y su reparto de paquetes.
+struct Lane {
     sink: Arc<Sink>,
-    workers: OutputWorkers,
-    options: BroadcastOptions,
-    info: StreamInfo,
     keyframe: KeyframeRequester,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     counters: Arc<Counters>,
-    started: Instant,
     hardware: bool,
+}
+
+impl Lane {
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(b) = self.sink.broadcaster.write().take() {
+            b.stop();
+        }
+        self.sink.recorder.write().take();
+    }
+}
+
+pub struct Stream {
+    /// El vídeo común: grabación y todos los destinos salvo los de Twitch con alertas.
+    main: Lane,
+    /// Segundo codificador con las alertas de Twitch encima, solo para los destinos de Twitch.
+    twitch: Mutex<Option<Lane>>,
+    twitch_source: Option<FrameSource>,
+    encoder: EncoderConfig,
+    /// A qué sinks llega cada paquete de audio.
+    audio: Arc<RwLock<Vec<Arc<Sink>>>>,
+    workers: OutputWorkers,
+    options: BroadcastOptions,
+    info: StreamInfo,
+    started: Instant,
 }
 
 fn profile(p: H264Profile) -> Profile {
@@ -76,14 +101,49 @@ fn profile(p: H264Profile) -> Profile {
     }
 }
 
+fn open_encoder(config: &EncoderConfig) -> Result<H264Encoder> {
+    H264Encoder::new(config)
+        .map_err(|e| anyhow!("{}: {e}", tr("No se pudo abrir el codificador de vídeo", "Could not open the video encoder")))
+}
+
+/// Pone en marcha el hilo de vídeo de un codificador ya abierto.
+fn spawn_lane(encoder: H264Encoder, config: &EncoderConfig, sink: Arc<Sink>, source: FrameSource, started: Instant) -> Result<Lane> {
+    let hardware = encoder.is_hardware();
+    let keyframe_flag = Arc::new(AtomicBool::new(true));
+    let flag = keyframe_flag.clone();
+    let keyframe: KeyframeRequester = Arc::new(move |_, _need: KeyframeNeed| flag.store(true, Ordering::Relaxed));
+    let counters = Arc::new(Counters::default());
+    counters.kbps_target.store(config.bitrate_kbps, Ordering::Relaxed);
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = VideoLoop {
+        encoder,
+        sink: sink.clone(),
+        source,
+        stop: stop.clone(),
+        keyframe: keyframe_flag,
+        counters: counters.clone(),
+        width: config.width as usize,
+        height: config.height as usize,
+        fps: config.fps,
+        started,
+    };
+    let thread = std::thread::Builder::new()
+        .name("midulive-video".into())
+        .spawn(move || worker.run())
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(Lane { sink, keyframe, stop, thread: Some(thread), counters, hardware })
+}
+
 impl Stream {
-    /// Abre el codificador y empieza a emitir a `destinations`.
+    /// Abre el codificador y empieza a emitir a `destinations`. Con `twitch_source` (el vídeo con las
+    /// alertas de Twitch encima), los destinos de Twitch salen de un segundo codificador.
     pub fn start(
         config: &Config,
         destinations: &[Destination],
         mixer: &Arc<Mixer>,
         workers: OutputWorkers,
         source: FrameSource,
+        twitch_source: Option<FrameSource>,
     ) -> Result<Self> {
         let video = &config.video;
         let out = &config.output;
@@ -96,7 +156,7 @@ impl Stream {
         if out.encoder.is_hevc() {
             log::warn!("HEVC no está disponible en Windows todavía: se emite en H.264");
         }
-        let encoder = H264Encoder::new(&EncoderConfig {
+        let encoder_config = EncoderConfig {
             width: video.width,
             height: video.height,
             fps: video.fps,
@@ -105,14 +165,10 @@ impl Stream {
             profile: profile(out.profile),
             cbr: out.rate_control == RateControl::Cbr,
             prefer_hardware: out.encoder != EncoderKind::H264Software,
-        })
-        .map_err(|e| anyhow!("{}: {e}", tr("No se pudo abrir el codificador de vídeo", "Could not open the video encoder")))?;
-        let hardware = encoder.is_hardware();
+        };
+        let encoder = open_encoder(&encoder_config)?;
 
         let sink = Arc::new(Sink::default());
-        let keyframe_flag = Arc::new(AtomicBool::new(true));
-        let flag = keyframe_flag.clone();
-        let keyframe: KeyframeRequester = Arc::new(move |_, _need: KeyframeNeed| flag.store(true, Ordering::Relaxed));
         let options = BroadcastOptions {
             hevc: false,
             auto_reconnect: out.auto_reconnect,
@@ -129,64 +185,89 @@ impl Stream {
         };
         let headers = Headers { metadata: Some(flv::metadata_packet(&info)), ..Headers::default() };
         *sink.headers.lock() = headers.clone();
-        if !destinations.is_empty() {
-            *sink.broadcaster.write() =
-                Some(Broadcaster::start(workers.clone(), destinations, options, headers, keyframe.clone()));
-        }
-
+        let (twitch_dests, others): (Vec<_>, Vec<_>) =
+            destinations.iter().cloned().partition(|d| twitch_source.is_some() && d.platform == Platform::Twitch);
         // El audio da el reloj de la sesión; el vídeo cuenta desde el mismo instante.
-        let audio_sink = sink.clone();
+        let fanout = Arc::new(RwLock::new(vec![sink.clone()]));
+        let audio_out = fanout.clone();
         let started = mixer
-            .start_encoding(out.audio_bitrate_kbps, Box::new(move |pkt| audio_sink.push(&pkt)))
+            .start_encoding(out.audio_bitrate_kbps, Box::new(move |pkt| push_all(&audio_out, &pkt)))
             .inspect_err(|_| {
                 if let Some(b) = sink.broadcaster.write().take() {
                     b.stop();
                 }
             })?;
         for rate in destinations.iter().map(|d| d.platform.audio_rate()).filter(|r| *r != 48_000) {
-            let rate_sink = sink.clone();
-            if let Err(e) = mixer.add_rate(rate, out.audio_bitrate_kbps, Box::new(move |pkt| rate_sink.push(&pkt))) {
+            let rate_out = fanout.clone();
+            if let Err(e) = mixer.add_rate(rate, out.audio_bitrate_kbps, Box::new(move |pkt| push_all(&rate_out, &pkt))) {
                 log::warn!("Audio a {rate} Hz no disponible: {e:#}");
             }
         }
 
-        let counters = Arc::new(Counters::default());
-        counters.kbps_target.store(kbps, Ordering::Relaxed);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = VideoLoop {
-            encoder,
-            sink: sink.clone(),
-            source,
-            stop: stop.clone(),
-            keyframe: keyframe_flag,
-            counters: counters.clone(),
-            width: video.width as usize,
-            height: video.height as usize,
-            fps: video.fps,
+        let main = spawn_lane(encoder, &encoder_config, sink, source, started)?;
+        if !others.is_empty() {
+            *main.sink.broadcaster.write() =
+                Some(Broadcaster::start(workers.clone(), &others, options, headers, main.keyframe.clone()));
+        }
+        let stream = Self {
+            main,
+            twitch: Mutex::new(None),
+            twitch_source,
+            encoder: encoder_config,
+            audio: fanout,
+            workers,
+            options,
+            info,
             started,
         };
-        let thread = std::thread::Builder::new()
-            .name("midulive-video".into())
-            .spawn(move || worker.run())
-            .map_err(|e| anyhow!("{e}"))?;
-        Ok(Self { sink, workers, options, info, keyframe, stop, thread: Some(thread), counters, started, hardware })
+        for dest in &twitch_dests {
+            stream.add(dest);
+        }
+        Ok(stream)
     }
 
     /// Hay destinos recibiendo.
     pub fn is_broadcasting(&self) -> bool {
-        self.sink.broadcaster.read().is_some()
+        self.main.sink.broadcaster.read().is_some() || self.twitch.lock().as_ref().is_some_and(|l| l.sink.broadcaster.read().is_some())
     }
 
     pub fn is_recording(&self) -> bool {
-        self.sink.recorder.read().is_some()
+        self.main.sink.recorder.read().is_some()
+    }
+
+    /// Abre el segundo codificador (el de Twitch) si hace falta y lo devuelve.
+    fn twitch_lane<'a>(&self, slot: &'a mut Option<Lane>) -> Option<&'a Lane> {
+        if slot.is_none() {
+            let source = self.twitch_source.clone()?;
+            let lane = open_encoder(&self.encoder)
+                .and_then(|encoder| {
+                    let sink = Arc::new(Sink::default());
+                    // Los destinos que lleguen más tarde necesitan los metadatos y el audio ya enviados.
+                    let mut headers = self.main.sink.headers.lock().clone();
+                    headers.video.clear();
+                    *sink.headers.lock() = headers;
+                    spawn_lane(encoder, &self.encoder, sink, source, self.started)
+                })
+                .inspect_err(|e| log::warn!("Alertas de Twitch no disponibles en la emisión: {e:#}"))
+                .ok()?;
+            self.audio.write().push(lane.sink.clone());
+            *slot = Some(lane);
+        }
+        slot.as_ref()
     }
 
     /// Suma un destino, también en pleno directo o con solo una grabación en marcha.
     pub fn add(&self, dest: &Destination) {
-        let mut guard = self.sink.broadcaster.write();
-        let headers = self.sink.headers.lock().clone();
+        let mut twitch = self.twitch.lock();
+        let lane = if dest.platform == Platform::Twitch && self.twitch_source.is_some() {
+            self.twitch_lane(&mut twitch).unwrap_or(&self.main)
+        } else {
+            &self.main
+        };
+        let mut guard = lane.sink.broadcaster.write();
+        let headers = lane.sink.headers.lock().clone();
         let broadcaster = guard.get_or_insert_with(|| {
-            Broadcaster::start(self.workers.clone(), &[], self.options, headers.clone(), self.keyframe.clone())
+            Broadcaster::start(self.workers.clone(), &[], self.options, headers.clone(), lane.keyframe.clone())
         });
         broadcaster.add(dest);
         broadcaster.adopt_headers(&headers);
@@ -194,53 +275,72 @@ impl Stream {
 
     /// Quita un destino. `true` si ya no queda nada que hacer (ni destinos ni grabación).
     pub fn remove(&self, id: u64) -> bool {
-        let mut guard = self.sink.broadcaster.write();
-        if let Some(b) = guard.as_mut() {
-            b.remove(id);
-            if b.is_empty()
-                && let Some(b) = guard.take()
-            {
-                b.stop();
+        let mut twitch = self.twitch.lock();
+        for lane in twitch.iter().chain(Some(&self.main)) {
+            let mut guard = lane.sink.broadcaster.write();
+            if let Some(b) = guard.as_mut() {
+                b.remove(id);
+                if b.is_empty()
+                    && let Some(b) = guard.take()
+                {
+                    b.stop();
+                }
             }
         }
-        guard.is_none() && !self.is_recording()
+        if twitch.as_ref().is_some_and(|l| l.sink.broadcaster.read().is_none()) {
+            self.close_twitch(twitch.take());
+        }
+        drop(twitch);
+        !self.is_broadcasting() && !self.is_recording()
+    }
+
+    fn close_twitch(&self, lane: Option<Lane>) {
+        if let Some(lane) = lane {
+            self.audio.write().retain(|s| !Arc::ptr_eq(s, &lane.sink));
+            lane.stop();
+        }
     }
 
     /// Deja de emitir a todos los destinos. `true` si no queda ni grabación.
     pub fn stop_broadcast(&self) -> bool {
-        if let Some(b) = self.sink.broadcaster.write().take() {
+        if let Some(b) = self.main.sink.broadcaster.write().take() {
             b.stop();
         }
+        let lane = self.twitch.lock().take();
+        self.close_twitch(lane);
         !self.is_recording()
     }
 
     /// Empieza a grabar un MP4 en `dir` con el mismo vídeo y audio que se emite.
     pub fn start_recording(&self, dir: &str) -> Result<PathBuf> {
-        let mut guard = self.sink.recorder.write();
+        let mut guard = self.main.sink.recorder.write();
         if let Some(recorder) = guard.as_ref() {
             return Ok(recorder.path.clone());
         }
-        let headers = self.sink.headers.lock().clone();
-        let recorder = Recorder::start(dir, self.info.clone(), headers, self.keyframe.clone(), &self.workers)?;
+        let headers = self.main.sink.headers.lock().clone();
+        let recorder = Recorder::start(dir, self.info.clone(), headers, self.main.keyframe.clone(), &self.workers)?;
         let path = recorder.path.clone();
         *guard = Some(recorder);
         drop(guard);
         // El MP4 empieza en un keyframe.
-        (self.keyframe)(None, KeyframeNeed::Now);
+        (self.main.keyframe)(None, KeyframeNeed::Now);
         Ok(path)
     }
 
     /// Cierra la grabación. Devuelve el archivo y si ya no queda nada en marcha.
     pub fn stop_recording(&self) -> Option<(PathBuf, bool)> {
         // Al soltar el grabador se cierra su canal y su hilo remata el archivo.
-        let recorder = self.sink.recorder.write().take()?;
+        let recorder = self.main.sink.recorder.write().take()?;
         Some((recorder.path.clone(), !self.is_broadcasting()))
     }
 
     pub fn resync(&self, mixer: &Mixer) -> bool {
         let now = Instant::now();
         let cutoff = now.saturating_duration_since(self.started).as_millis() as u32;
-        let requested = self.sink.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff));
+        let mut requested = self.main.sink.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff));
+        if let Some(lane) = self.twitch.lock().as_ref() {
+            requested |= lane.sink.broadcaster.read().as_ref().is_some_and(|b| b.resync(cutoff));
+        }
         if requested {
             mixer.resync(now);
         }
@@ -252,40 +352,48 @@ impl Stream {
     }
 
     pub fn fill_stats(&self, stats: &mut Stats, canvas: crate::config::Canvas) {
-        stats.frames_encoded += self.counters.encoded.load(Ordering::Relaxed);
-        stats.frames_failed += self.counters.failed.load(Ordering::Relaxed);
-        let target = self.counters.kbps_target.load(Ordering::Relaxed);
-        stats.bitrates.push(CanvasBitrate { canvas, current: target, target });
-        if let Some(b) = self.sink.broadcaster.read().as_ref() {
-            for status in b.statuses() {
-                let kbps = status.kbps.load(Ordering::Relaxed);
-                stats.total_kbps += kbps;
-                stats.dests.push(DestStats {
-                    id: status.id,
-                    state: Some(status.state()),
-                    kbps,
-                    dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
-                    total_frames: status.total_frames.load(Ordering::Relaxed),
-                });
+        let twitch = self.twitch.lock();
+        for lane in std::iter::once(&self.main).chain(twitch.as_ref()) {
+            stats.frames_encoded += lane.counters.encoded.load(Ordering::Relaxed);
+            stats.frames_failed += lane.counters.failed.load(Ordering::Relaxed);
+            if std::ptr::eq(lane, &self.main) {
+                let target = lane.counters.kbps_target.load(Ordering::Relaxed);
+                stats.bitrates.push(CanvasBitrate { canvas, current: target, target });
+            }
+            if let Some(b) = lane.sink.broadcaster.read().as_ref() {
+                for status in b.statuses() {
+                    let kbps = status.kbps.load(Ordering::Relaxed);
+                    stats.total_kbps += kbps;
+                    stats.dests.push(DestStats {
+                        id: status.id,
+                        state: Some(status.state()),
+                        kbps,
+                        dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
+                        total_frames: status.total_frames.load(Ordering::Relaxed),
+                    });
+                }
             }
         }
     }
 
     pub fn is_hardware(&self) -> bool {
-        self.hardware
+        self.main.hardware
     }
 
     /// Para el vídeo y cierra los destinos en segundo plano.
-    pub fn stop(mut self, mixer: &Mixer) {
+    pub fn stop(self, mixer: &Mixer) {
         mixer.stop_encoding();
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let lane = self.twitch.lock().take();
+        if let Some(lane) = lane {
+            lane.stop();
         }
-        if let Some(b) = self.sink.broadcaster.write().take() {
-            b.stop();
-        }
-        self.sink.recorder.write().take();
+        self.main.stop();
+    }
+}
+
+fn push_all(sinks: &RwLock<Vec<Arc<Sink>>>, pkt: &MediaPacket) {
+    for sink in sinks.read().iter() {
+        sink.push(pkt);
     }
 }
 

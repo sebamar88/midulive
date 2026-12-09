@@ -340,12 +340,12 @@ impl Inner {
 
     /// Capas de las fuentes «Alertas de Twitch», en coordenadas del lienzo. No van en la salida
     /// común: solo se ponen sobre lo que se enseña en la vista previa.
-    fn alert_layers(&self, scene: &Scene) -> Vec<compose::Layer> {
+    fn alert_layers(&self, scene: &Scene, for_stream: bool) -> Vec<compose::Layer> {
         let Some((alert, pose)) = self.alert.lock().shown(std::time::Instant::now()) else { return Vec::new() };
         let mut layers = Vec::new();
         for source in &scene.sources {
             let SourceKind::TwitchAlerts(style) = &source.kind else { continue };
-            if !source.visible || source.w < 1.0 || source.h < 1.0 || !(alert.test || style.shows(alert.event)) {
+            if !source.visible || source.w < 1.0 || source.h < 1.0 || (alert.test && for_stream) || !(alert.test || style.shows(alert.event)) {
                 continue;
             }
             let key = alert::fingerprint(&alert, style, source.w);
@@ -358,9 +358,9 @@ impl Inner {
         layers
     }
 
-    /// `frame` con las alertas de Twitch encima.
-    fn with_alerts(&self, frame: PixelBuffer, scene: &Scene) -> PixelBuffer {
-        let alerts = self.alert_layers(scene);
+    /// `frame` con las alertas de Twitch encima. Las pruebas del editor solo se ven en la vista previa.
+    fn with_alerts(&self, frame: PixelBuffer, scene: &Scene, for_stream: bool) -> PixelBuffer {
+        let alerts = self.alert_layers(scene, for_stream);
         if alerts.is_empty() {
             return frame;
         }
@@ -431,6 +431,12 @@ impl Inner {
         let frame = self.compose_main(video.width as usize, video.height as usize)?;
         *self.last_output.lock() = Some(frame.clone());
         Some(frame)
+    }
+
+    /// El fotograma de salida con las alertas de Twitch encima: lo que reciben los destinos de Twitch.
+    fn twitch_frame(&self) -> Option<PixelBuffer> {
+        let frame = self.last_output.lock().clone()?;
+        Some(self.with_alerts(frame, &self.scene.lock().clone(), true))
     }
 
     fn frame_of(&self, source: &Source) -> Option<PixelBuffer> {
@@ -626,7 +632,7 @@ impl Engine {
         if inner.stream.lock().is_some()
             && let Some(frame) = inner.last_output.lock().clone()
         {
-            return Some(inner.with_alerts(frame, &inner.scene.lock().clone()));
+            return Some(inner.with_alerts(frame, &inner.scene.lock().clone(), false));
         }
         let video = inner.video.lock().clone();
         let (pw, _) = *inner.preview_size.lock();
@@ -634,7 +640,7 @@ impl Engine {
         let width = if pw == 0 { video.width / 2 } else { pw.min(video.width) }.max(2) & !1;
         let height = ((u64::from(width) * u64::from(video.height) / u64::from(video.width.max(1))) as u32).max(2) & !1;
         let frame = inner.compose_main(width as usize, height as usize)?;
-        Some(inner.with_alerts(frame, &inner.scene.lock().clone()))
+        Some(inner.with_alerts(frame, &inner.scene.lock().clone(), false))
     }
 
     pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
@@ -721,7 +727,10 @@ impl Engine {
     fn open_stream(&self, config: &Config, destinations: &[Destination]) -> Result<Stream> {
         let weak = Arc::downgrade(&self.inner);
         let source: stream::FrameSource = Arc::new(move || weak.upgrade()?.output_frame());
-        Stream::start(config, destinations, &self.inner.mixer, self.inner.workers.clone(), source)
+        let weak = Arc::downgrade(&self.inner);
+        let twitch: Option<stream::FrameSource> =
+            config.has_twitch_only_sources().then(|| Arc::new(move || weak.upgrade()?.twitch_frame()) as stream::FrameSource);
+        Stream::start(config, destinations, &self.inner.mixer, self.inner.workers.clone(), source, twitch)
     }
 
     pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
@@ -1071,6 +1080,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(900));
         assert!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()) > 2000, "la alerta se ve en la vista previa");
         assert_eq!(lit_pixels(&engine.inner.output_frame().unwrap()), 0, "la salida común no la lleva");
+        assert!(lit_pixels(&engine.inner.twitch_frame().unwrap()) > 2000, "la copia para Twitch sí");
         // Una alerta que la fuente no muestra (filtro) tampoco aparece, salvo las de prueba.
         let mut filtered = config.clone();
         let SourceKind::TwitchAlerts(style) = &mut filtered.active_scene_mut().sources[0].kind else { unreachable!() };
@@ -1080,6 +1090,7 @@ mod tests {
         engine.set_twitch_alert(Some(crate::config::TwitchAlert { key: 2, test: true, ..alert }));
         std::thread::sleep(std::time::Duration::from_millis(1000));
         assert!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()) > 2000, "la prueba ignora los filtros");
+        assert_eq!(lit_pixels(&engine.inner.twitch_frame().unwrap()), 0, "las pruebas del editor no salen en la emisión");
     }
 
     #[test]
@@ -1219,6 +1230,67 @@ mod tests {
         assert!(text.contains("codec_name=aac"), "{text}");
         let frames: u32 = text.lines().find_map(|l| l.strip_prefix("nb_read_frames=")?.parse().ok()).unwrap_or(0);
         assert!(frames > 100, "solo {frames} fotogramas: {text}");
+    }
+
+    /// Dos destinos locales: el de Twitch recibe las alertas, el otro no.
+    #[test]
+    #[ignore = "necesita ffmpeg: cargo test -- --ignored"]
+    fn twitch_destinations_get_the_alerts_and_the_others_do_not() {
+        let dir = std::env::temp_dir().join("midulive-twitch-alert-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listen = |port: u16, name: &str| {
+            let out = dir.join(name);
+            let _ = std::fs::remove_file(&out);
+            let child = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-listen", "1", "-i", &format!("rtmp://127.0.0.1:{port}/live/test"), "-c", "copy"])
+                .arg(&out)
+                .spawn()
+                .expect("ffmpeg en el PATH");
+            (child, out)
+        };
+        let (mut twitch_server, twitch_out) = listen(19352, "twitch.flv");
+        let (mut other_server, other_out) = listen(19353, "other.flv");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        let mut red = Source::new("Rojo", SourceKind::Color { rgb: 0xFF0000 }, (640, 360));
+        (red.x, red.y, red.w, red.h) = (0.0, 0.0, 640.0, 360.0);
+        let mut alerts = Source::new("Alertas", SourceKind::TwitchAlerts(Default::default()), (640, 360));
+        (alerts.x, alerts.y, alerts.w, alerts.h) = (0.0, 0.0, 640.0, 360.0);
+        config.active_scene_mut().sources = vec![red, alerts];
+        let destination = |platform, port: u16| {
+            let mut dest = Destination::new(platform);
+            dest.enabled = true;
+            dest.server = format!("rtmp://127.0.0.1:{port}/live");
+            dest.key = "test".into();
+            dest
+        };
+        config.destinations = vec![destination(crate::config::Platform::Twitch, 19352), destination(crate::config::Platform::Custom, 19353)];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_twitch_alert(Some(crate::config::TwitchAlert { key: 1, name: "midudev".into(), color: 0xFF4500, title: "Suscripción".into(), ..Default::default() }));
+        engine.start_stream(&config).expect("emitir");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        engine.stop_stream();
+        engine.wait_for_outputs();
+        engine.shutdown();
+        let _ = (twitch_server.wait(), other_server.wait());
+        // Fotograma a los 3 s: cuántos píxeles no son rojos.
+        let off_red = |file: &std::path::Path| {
+            let png = dir.join(format!("{}.png", file.file_stem().unwrap().to_string_lossy()));
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-ss", "3", "-i"])
+                .arg(file)
+                .args(["-frames:v", "1"])
+                .arg(&png)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            image::open(&png).unwrap().into_rgb8().pixels().filter(|p| !(p[0] > 200 && p[1] < 60 && p[2] < 60)).count()
+        };
+        let (twitch, other) = (off_red(&twitch_out), off_red(&other_out));
+        assert!(twitch > 2000, "Twitch lleva la alerta: {twitch}");
+        assert!(other < 500, "el otro destino sigue rojo liso: {other}");
     }
 
     #[test]
