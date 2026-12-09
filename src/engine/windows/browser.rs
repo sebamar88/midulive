@@ -107,7 +107,17 @@ fn open(source: &BrowserSource, health: &Health, on_frame: Arc<dyn Fn(PixelBuffe
     Some(page)
 }
 
+/// Espera antes de rehacer la página. Si murió tras haber dibujado algo, enseguida; si no ha dibujado
+/// nunca (sin runtime de WebView2, URL que no abre), con la espera creciente.
+fn cooldown(crashed: bool, drew_since_reopen: bool, wait: Duration) -> Duration {
+    if crashed && drew_since_reopen { Duration::from_secs(2) } else { wait }
+}
+
 fn run(source: &BrowserSource, stop: &AtomicBool, on_frame: Arc<dyn Fn(PixelBuffer) + Send + Sync>) {
+    if source.resolved_url().is_none() {
+        // Sin URL no hay nada que abrir: no se reintenta.
+        return;
+    }
     let fps = u64::from(source.fps.clamp(1, 60));
     let interval = Duration::from_nanos(1_000_000_000 / fps);
     let drawn = Arc::new(AtomicU64::new(0));
@@ -129,9 +139,9 @@ fn run(source: &BrowserSource, stop: &AtomicBool, on_frame: Arc<dyn Fn(PixelBuff
         let crashed = page.as_ref().is_none_or(|p| p.terminated_flag().load(Ordering::Acquire));
         let stuck = health.busy.load(Ordering::Acquire) && now.saturating_duration_since(requested_at) >= SNAPSHOT_STUCK;
         let failing = u64::from(health.failures.load(Ordering::Relaxed)) >= FAILING_SECS * fps;
-        let cooldown = if crashed { Duration::from_secs(2) } else { wait };
+        let drawn_now = drawn.load(Ordering::Relaxed);
+        let cooldown = cooldown(crashed, drawn_now > drawn_then, wait);
         if (crashed || stuck || failing) && recreated_at.is_none_or(|t| now.saturating_duration_since(t) >= cooldown) {
-            let drawn_now = drawn.load(Ordering::Relaxed);
             wait = if recreated_at.is_some() && drawn_now == drawn_then { (wait * 2).min(RECREATE_MAX) } else { RECREATE_EVERY };
             drawn_then = drawn_now;
             recreated_at = Some(now);
@@ -155,7 +165,15 @@ fn run(source: &BrowserSource, stop: &AtomicBool, on_frame: Arc<dyn Fn(PixelBuff
 
 #[cfg(test)]
 mod tests {
-    use super::{css_script, host_of};
+    use super::{cooldown, css_script, host_of};
+    use std::time::Duration;
+
+    #[test]
+    fn a_page_that_never_draws_backs_off_instead_of_reopening_every_two_seconds() {
+        let wait = Duration::from_secs(40);
+        assert_eq!(cooldown(true, false, wait), wait, "nunca dibujó: espera creciente");
+        assert_eq!(cooldown(true, true, wait), Duration::from_secs(2), "murió tras dibujar: enseguida");
+    }
 
     #[test]
     fn logs_never_keep_an_overlay_key() {

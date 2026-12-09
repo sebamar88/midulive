@@ -439,7 +439,12 @@ impl H264Encoder {
     }
 
     fn drain_sync(&mut self, frames: &mut Vec<EncodedFrame>) -> Result<(), String> {
-        while self.pull_output(frames)? {}
+        // Con tope: un MFT que siempre dijera «otra más» no debe colgar el hilo de vídeo.
+        for _ in 0..256 {
+            if !self.pull_output(frames)? {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -486,7 +491,12 @@ impl H264Encoder {
                     Ok(true)
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(true),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // El MFT cambió su formato de salida: hay que aceptar el nuevo antes de seguir.
+                    let kind = self.transform.GetOutputAvailableType(0, 0).map_err(|e| msg("tipo de salida nuevo", e))?;
+                    self.transform.SetOutputType(0, &kind, 0).map_err(|e| msg("renegociar la salida", e))?;
+                    Ok(true)
+                }
                 Err(e) => Err(msg("ProcessOutput", e)),
             }
         }
