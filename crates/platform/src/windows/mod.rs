@@ -5,6 +5,7 @@
 //! necesita para arrancar; el resto se añade módulo a módulo.
 
 pub mod aac;
+pub mod capture;
 pub mod cg;
 pub mod cv;
 pub mod input;
