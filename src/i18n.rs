@@ -78,7 +78,7 @@ macro_rules! trf {
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
 fn system_prefers_english() -> bool {
-    objc2::rc::autoreleasepool(|_| {
+    platform::pool(|| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();
         let codes: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
         prefers_english(codes.iter().map(String::as_str))

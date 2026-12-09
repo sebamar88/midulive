@@ -72,7 +72,7 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
-        objc2::rc::autoreleasepool(|_| {
+        platform::pool(|| {
             let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
             // Vídeos grabados en vertical: la transformación gira 90°.
             let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;

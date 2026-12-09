@@ -19,3 +19,23 @@
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
+
+/// Ejecuta `f` dentro de un `autoreleasepool` en macOS; en el resto de sistemas
+/// simplemente la llama. Así el motor no nombra `objc2` para liberar memoria temporal.
+#[cfg(target_os = "macos")]
+pub fn pool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pool_returns_closure_value() {
+        assert_eq!(super::pool(|| 7), 7);
+    }
+}

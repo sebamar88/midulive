@@ -93,7 +93,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
-    let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
+    let (os_version_string, release) = platform::pool(|| {
         let info = objc2_foundation::NSProcessInfo::processInfo();
         let version = info.operatingSystemVersion();
         let release = match version.majorVersion {

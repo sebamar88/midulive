@@ -74,7 +74,7 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            objc2::rc::autoreleasepool(|_| {
+            platform::pool(|| {
                 let info = NSProcessInfo::processInfo();
                 self.thermal = match info.thermalState() {
                     NSProcessInfoThermalState::Fair => Thermal::Fair,
