@@ -37,6 +37,7 @@ objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics = "0.3"
+webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Foundation",
     "Graphics_Capture",
@@ -68,6 +69,7 @@ windows = { version = "0.62", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }

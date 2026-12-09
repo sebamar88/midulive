@@ -5,6 +5,8 @@ pub use super::stats::{FrameHealth, Levels, Stats};
 
 #[path = "alert.rs"]
 mod alert;
+#[path = "browser.rs"]
+mod browser;
 #[path = "card.rs"]
 mod card;
 #[path = "chat.rs"]
@@ -144,7 +146,11 @@ fn visible_displays(scene: &Scene) -> impl Iterator<Item = (&Source, CaptureKey)
         .iter()
         .filter(|s| s.visible && matches!(
             s.kind,
-            SourceKind::Display { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. } | SourceKind::Video { .. }
+            SourceKind::Display { .. }
+                | SourceKind::Window { .. }
+                | SourceKind::Camera { .. }
+                | SourceKind::Video { .. }
+                | SourceKind::Browser(_)
         ))
         .filter_map(|s| CaptureKey::for_source(&s.kind).map(|key| (s, key)))
 }
@@ -155,6 +161,7 @@ enum Session {
     Screen(CaptureSession),
     Camera(platform::camera::CameraSession),
     Video(player::VideoPlayer),
+    Browser(browser::BrowserCapture),
 }
 
 /// Hilo de capturas: dueño de las sesiones; publica los fotogramas en `slots`.
@@ -234,7 +241,10 @@ fn capture_worker(
                     (format!("vídeo {path}"), Ok(Session::Video(player::VideoPlayer::start(path, control, on_frame))))
                 }
                 CaptureKey::Window(id) => (format!("ventana {id}"), CaptureSession::start_window(*id, true, fps, on_frame).map(Session::Screen)),
-                _ => continue,
+                CaptureKey::Browser(page) => (
+                    format!("navegador {}", page.url),
+                    Ok(Session::Browser(browser::BrowserCapture::start(page, on_frame))),
+                ),
             };
             match started {
                 Ok(session) => {
@@ -598,6 +608,7 @@ impl Engine {
             .map(|(source, _)| {
                 let health = match self.inner.frame_of(source) {
                     None => FrameHealth::Missing,
+                    Some(_) if matches!(source.kind, SourceKind::Browser(_)) => FrameHealth::Ok,
                     Some(frame) if is_black(&frame) => FrameHealth::Black,
                     Some(_) => FrameHealth::Ok,
                 };
@@ -1116,6 +1127,29 @@ mod tests {
         drop(lock);
         assert!(engine.inner.has_animation(), "el vídeo mantiene la vista previa viva");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    #[ignore = "abre WebView2 de verdad"]
+    fn a_web_source_draws_the_page_with_a_transparent_background() {
+        let mut config = Config::default();
+        config.video.width = 320;
+        config.video.height = 180;
+        let page = crate::config::BrowserSource {
+            url: "data:text/html,<body><div style='width:100px;height:100px;background:rgb(255,0,0)'></div></body>".into(),
+            width: 320,
+            height: 180,
+            ..Default::default()
+        };
+        let mut source = Source::new("Web", SourceKind::Browser(page), (320, 180));
+        (source.x, source.y, source.w, source.h) = (0.0, 0.0, 320.0, 180.0);
+        config.active_scene_mut().sources = vec![source];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 320, 180);
+        let frame = wait_for_pixels(&engine, true);
+        let red = px(&frame, 50, 50);
+        assert!(red[2] > 200 && red[1] < 60 && red[0] < 60, "el cuadrado rojo: {red:?}");
+        assert_eq!(px(&frame, 250, 150)[..3], [0, 0, 0], "fuera del cuadrado, transparente sobre negro");
     }
 
     #[test]

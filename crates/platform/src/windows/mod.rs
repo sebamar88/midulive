@@ -17,5 +17,6 @@ pub mod system;
 pub mod text;
 pub mod video_file;
 pub mod video;
+pub mod web;
 
 pub use system::{Thermal, os_description, power_state, preferred_languages};
