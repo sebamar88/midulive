@@ -868,20 +868,22 @@ mod tests {
         (produced, bytes / produced.max(1))
     }
 
-    // Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
-    #[cfg(target_os = "macos")]
     #[test]
     fn aac_encodes_blocks_at_requested_bitrate() {
         let (produced, avg_low) = encode_noise(96);
         assert!(produced >= 58, "sólo {produced} paquetes AAC");
-        let (_, avg_high) = encode_noise(256);
-        // 96 kbps ≈ 256 bytes/paquete; 256 kbps ≈ 683 bytes/paquete.
+        // El MFT de AAC de Windows llega a 192 kbps en estéreo; AudioToolbox a 256.
+        let high = if cfg!(target_os = "macos") { 256 } else { 192 };
+        let (_, avg_high) = encode_noise(high);
+        // 96 kbps ≈ 256 bytes/paquete; 256 kbps ≈ 683 bytes/paquete (2,667 bytes por kbps).
+        let expected = high as f64 * 2.667;
         assert!((180..330).contains(&avg_low), "96 kbps → {avg_low} bytes");
-        assert!((520..800).contains(&avg_high), "256 kbps → {avg_high} bytes");
+        assert!(
+            (expected * 0.76..expected * 1.17).contains(&(avg_high as f64)),
+            "{high} kbps → {avg_high} bytes"
+        );
     }
 
-    // Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
-    #[cfg(target_os = "macos")]
     #[test]
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
@@ -912,8 +914,6 @@ mod tests {
     }
 
     /// Instagram recibe el audio a 44,1 kHz: el mismo, con el mismo reloj.
-    // Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_second_rate_keeps_the_clock_of_the_first() {
         let mixer = Mixer {
@@ -943,8 +943,6 @@ mod tests {
         assert!(last[0].abs_diff(last[1]) < 60, "{last:?}");
     }
 
-    // Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
-    #[cfg(target_os = "macos")]
     #[test]
     fn manual_resync_keeps_shared_aac_continuous_for_recording() {
         let encode = |resync: bool| {
