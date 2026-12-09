@@ -3,6 +3,8 @@
 
 pub use super::stats::{FrameHealth, Levels, Stats};
 
+#[path = "compose.rs"]
+mod compose;
 #[path = "scale.rs"]
 mod scale;
 #[path = "stream.rs"]
@@ -58,6 +60,15 @@ struct Inner {
     slots: Arc<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>,
     commands: std::sync::mpsc::Sender<Command>,
     stream: Mutex<Option<Stream>>,
+    /// Imágenes de archivo ya decodificadas (`None`: no se pudo leer).
+    images: Mutex<HashMap<String, Option<PixelBuffer>>>,
+    /// Tamaño sin recortar de cada fuente con imagen (referencia del recorte).
+    native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
+    /// Tamaño al que se pinta la vista previa.
+    preview_size: Mutex<(u32, u32)>,
+    /// Último fotograma que se emitió: la vista previa lo enseña mientras se emite.
+    last_output: Mutex<Option<PixelBuffer>>,
+    video: Mutex<VideoSettings>,
     workers: OutputWorkers,
 }
 
@@ -83,6 +94,18 @@ fn close(capture: Option<AudioCapture>) {
     if let Some(capture) = capture {
         platform::process::spawn_detached("midulive-close-capture", move || drop(capture));
     }
+}
+
+/// Decodifica una imagen de archivo a BGRA. Acepta rutas y URLs `file://`.
+fn load_image(path: &str) -> Option<PixelBuffer> {
+    let path = path.strip_prefix("file:///").unwrap_or(path);
+    let rgba = image::open(path).inspect_err(|e| log::warn!("No se pudo abrir la imagen {path}: {e}")).ok()?.into_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    let mut data = rgba.into_raw();
+    for px in data.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    PixelBuffer::from_bgra(width, height, width * 4, data)
 }
 
 fn unsupported() -> anyhow::Error {
@@ -177,10 +200,44 @@ impl Inner {
         }
     }
 
-    /// Fotograma del lienzo principal: la primera pantalla visible (sin compositor todavía).
-    fn main_frame(&self) -> Option<PixelBuffer> {
+    /// Imagen de una fuente: captura en vivo o archivo de imagen.
+    fn source_frame(&self, source: &Source) -> Option<PixelBuffer> {
+        match &source.kind {
+            SourceKind::Image { path } => self.image(path),
+            _ => self.frame_of(source),
+        }
+    }
+
+    fn image(&self, path: &str) -> Option<PixelBuffer> {
+        self.images.lock().entry(path.to_owned()).or_insert_with(|| load_image(path)).clone()
+    }
+
+    /// El lienzo principal compuesto a `width`×`height` (el tamaño de salida es el de `video`).
+    fn compose_main(&self, width: usize, height: usize) -> Option<PixelBuffer> {
         let scene = self.scene.lock().clone();
-        visible_displays(&scene).find_map(|(source, _)| self.frame_of(source))
+        let video = self.video.lock().clone();
+        let layers = compose::layers_for(
+            &scene,
+            |source| self.source_frame(source),
+            |id, size| {
+                self.native_sizes.lock().insert(id, size);
+            },
+        );
+        let k = width as f32 / video.width.max(1) as f32;
+        if (k - 1.0).abs() < f32::EPSILON {
+            compose::render(&layers, width, height, 0)
+        } else {
+            let scaled: Vec<_> = layers.iter().map(|layer| layer.scaled(k)).collect();
+            compose::render(&scaled, width, height, 0)
+        }
+    }
+
+    /// Fotograma de salida: el lienzo principal al tamaño del vídeo.
+    fn output_frame(&self) -> Option<PixelBuffer> {
+        let video = self.video.lock().clone();
+        let frame = self.compose_main(video.width as usize, video.height as usize)?;
+        *self.last_output.lock() = Some(frame.clone());
+        Some(frame)
     }
 
     fn frame_of(&self, source: &Source) -> Option<PixelBuffer> {
@@ -211,6 +268,11 @@ impl Engine {
             slots,
             commands,
             stream: Mutex::default(),
+            images: Mutex::default(),
+            native_sizes: Mutex::default(),
+            preview_size: Mutex::default(),
+            last_output: Mutex::default(),
+            video: Mutex::new(config.video.clone()),
             workers: OutputWorkers::default(),
         });
         inner.sync();
@@ -246,6 +308,7 @@ impl Engine {
     }
 
     pub fn set_video(&self, video: &VideoSettings) {
+        *self.inner.video.lock() = video.clone();
         let changed = std::mem::replace(&mut *self.inner.fps.lock(), video.fps) != video.fps;
         if changed {
             self.inner.sync();
@@ -335,10 +398,25 @@ impl Engine {
         if canvas != Canvas::Main {
             return None;
         }
-        self.inner.main_frame()
+        let inner = &self.inner;
+        if inner.stream.lock().is_some()
+            && let Some(frame) = inner.last_output.lock().clone()
+        {
+            return Some(frame);
+        }
+        let video = inner.video.lock().clone();
+        let (pw, ph) = *inner.preview_size.lock();
+        // Mismo aspecto que el lienzo; sin tamaño pedido todavía, la mitad.
+        let width = if pw == 0 { video.width / 2 } else { pw.min(video.width) }.max(2) & !1;
+        let height = ((u64::from(width) * u64::from(video.height) / u64::from(video.width.max(1))) as u32).max(2) & !1;
+        inner.compose_main(width as usize, height as usize)
     }
 
-    pub fn set_preview_size(&self, _canvas: Canvas, _width: u32, _height: u32) {}
+    pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
+        if canvas == Canvas::Main {
+            *self.inner.preview_size.lock() = (width, height);
+        }
+    }
 
     pub fn preview_seen(&self) {
         *self.inner.preview_visible.lock() = true;
@@ -353,10 +431,7 @@ impl Engine {
     }
 
     pub fn native_size(&self, source_id: u64) -> Option<(f32, f32)> {
-        let scene = self.inner.scene.lock().clone();
-        let source = scene.sources.iter().find(|s| s.id == source_id)?;
-        let frame = self.inner.frame_of(source)?;
-        Some((frame.width() as f32, frame.height() as f32))
+        self.inner.native_sizes.lock().get(&source_id).copied()
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -400,7 +475,7 @@ impl Engine {
             ));
         }
         let weak = Arc::downgrade(&self.inner);
-        let source: stream::FrameSource = Arc::new(move || weak.upgrade()?.main_frame());
+        let source: stream::FrameSource = Arc::new(move || weak.upgrade()?.output_frame());
         let stream = Stream::start(config, &main, &self.inner.mixer, self.inner.workers.clone(), source)?;
         log::info!(
             "Emisión iniciada: {} · {}×{}@{} · {} {} kbps · audio {} kbps",
@@ -517,6 +592,62 @@ mod tests {
         assert!(!engine.is_streaming() && !engine.is_recording());
     }
 
+    fn write_png(name: &str, rgba: [u8; 4]) -> String {
+        let path = std::env::temp_dir().join(name);
+        image::RgbaImage::from_pixel(16, 16, image::Rgba(rgba)).save(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn px(frame: &PixelBuffer, x: usize, y: usize) -> [u8; 4] {
+        let lock = frame.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        plane.data[y * plane.stride + x * 4..][..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn an_image_source_and_a_color_source_compose_in_order_into_the_preview() {
+        let path = write_png("midulive-engine-red.png", [255, 0, 0, 255]);
+        let mut config = Config::default();
+        config.video.width = 320;
+        config.video.height = 180;
+        let mut image = Source::new("Imagen", SourceKind::Image { path }, (16, 16));
+        (image.x, image.y, image.w, image.h) = (0.0, 0.0, 160.0, 160.0);
+        let mut color = Source::new("Color", SourceKind::Color { rgb: 0x0000FF }, (10, 10));
+        (color.x, color.y, color.w, color.h) = (80.0, 0.0, 80.0, 80.0);
+        config.active_scene_mut().sources = vec![image.clone(), color];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 320, 180);
+        let frame = engine.preview_frame(Canvas::Main).expect("composición");
+        assert_eq!((frame.width(), frame.height()), (320, 180));
+        assert_eq!(px(&frame, 20, 20), [0, 0, 255, 255], "la imagen (roja) se ve en BGRA");
+        assert_eq!(px(&frame, 100, 20), [255, 0, 0, 255], "el color (azul) va encima");
+        assert_eq!(px(&frame, 300, 170), [0, 0, 0, 255], "fondo");
+        assert_eq!(engine.native_size(image.id), Some((16.0, 16.0)));
+    }
+
+    #[test]
+    fn the_preview_scales_to_the_requested_size_with_the_canvas_aspect() {
+        let mut config = Config::default();
+        config.active_scene_mut().sources = vec![{
+            let mut c = Source::new("Color", SourceKind::Color { rgb: 0xFFFFFF }, (10, 10));
+            (c.x, c.y, c.w, c.h) = (0.0, 0.0, 1920.0, 1080.0);
+            c
+        }];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 640, 999);
+        let frame = engine.preview_frame(Canvas::Main).unwrap();
+        assert_eq!((frame.width(), frame.height()), (640, 360));
+        assert_eq!(px(&frame, 639, 359), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_missing_image_file_is_skipped_not_fatal() {
+        let mut config = Config::default();
+        config.active_scene_mut().sources = vec![Source::new("x", SourceKind::Image { path: "C:/no/existe.png".into() }, (16, 16))];
+        let (engine, _preview) = Engine::new(&config);
+        assert!(engine.preview_frame(Canvas::Main).is_some());
+    }
+
     #[test]
     fn the_vertical_canvas_alone_is_rejected() {
         let mut config = config_with_display();
@@ -582,7 +713,8 @@ mod tests {
     fn without_display_sources_nothing_is_captured() {
         let (engine, _preview) = Engine::new(&Config::default());
         engine.inner.flush();
-        assert!(engine.preview_frame(Canvas::Main).is_none());
+        // Sin fuentes la vista previa es el lienzo vacío: negro.
+        assert_eq!(px(&engine.preview_frame(Canvas::Main).unwrap(), 0, 0), [0, 0, 0, 255]);
         assert!(engine.inner.slots.lock().is_empty());
     }
 

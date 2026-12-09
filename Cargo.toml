@@ -39,7 +39,7 @@ objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 [workspace]
 members = ["crates/platform"]
