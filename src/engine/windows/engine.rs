@@ -3,7 +3,14 @@
 
 pub use super::stats::{FrameHealth, Levels, Stats};
 
+#[path = "scale.rs"]
+mod scale;
+#[path = "stream.rs"]
+mod stream;
+
 use super::audio::{AudioInput, Mixer};
+use super::output::OutputWorkers;
+use stream::Stream;
 use super::capture::{CaptureKey, FrameSlot};
 use super::sys::{PixelBuffer, is_black};
 use crate::config::{
@@ -50,6 +57,8 @@ struct Inner {
     /// Último fotograma de cada pantalla en captura (lo escribe el hilo de capturas).
     slots: Arc<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>,
     commands: std::sync::mpsc::Sender<Command>,
+    stream: Mutex<Option<Stream>>,
+    workers: OutputWorkers,
 }
 
 #[derive(Clone)]
@@ -168,6 +177,12 @@ impl Inner {
         }
     }
 
+    /// Fotograma del lienzo principal: la primera pantalla visible (sin compositor todavía).
+    fn main_frame(&self) -> Option<PixelBuffer> {
+        let scene = self.scene.lock().clone();
+        visible_displays(&scene).find_map(|(source, _)| self.frame_of(source))
+    }
+
     fn frame_of(&self, source: &Source) -> Option<PixelBuffer> {
         let key = CaptureKey::for_source(&source.kind)?;
         self.slots.lock().get(&key)?.get()
@@ -195,6 +210,8 @@ impl Engine {
             fps: Mutex::new(config.video.fps),
             slots,
             commands,
+            stream: Mutex::default(),
+            workers: OutputWorkers::default(),
         });
         inner.sync();
         (Self { inner }, preview_rx)
@@ -318,8 +335,7 @@ impl Engine {
         if canvas != Canvas::Main {
             return None;
         }
-        let scene = self.inner.scene.lock().clone();
-        visible_displays(&scene).find_map(|(source, _)| self.inner.frame_of(source))
+        self.inner.main_frame()
     }
 
     pub fn set_preview_size(&self, _canvas: Canvas, _width: u32, _height: u32) {}
@@ -344,28 +360,93 @@ impl Engine {
     }
 
     pub fn is_streaming(&self) -> bool {
-        false
+        self.inner.stream.lock().is_some()
     }
 
     pub fn is_recording(&self) -> bool {
         false
     }
 
-    pub fn start_stream(&self, _config: &Config) -> Result<()> {
-        bail!(unsupported())
+    pub fn start_stream(&self, config: &Config) -> Result<()> {
+        let mut slot = self.inner.stream.lock();
+        if slot.is_some() {
+            return Ok(());
+        }
+        let destinations: Vec<_> = config
+            .destinations
+            .iter()
+            .filter(|d| d.enabled && d.is_configured())
+            .map(Destination::for_stream)
+            .collect();
+        if destinations.is_empty() {
+            bail!(tr(
+                "No hay destinos activos con servidor y clave. Configúralos en Ajustes → Emisión.",
+                "No active destinations with a server and stream key. Set them up in Settings → Stream.",
+            ));
+        }
+        for dest in &destinations {
+            super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
+        }
+        // Solo hay lienzo principal; el vertical y Twitch Enhanced Broadcasting llegarán con el compositor.
+        let (main, skipped): (Vec<_>, Vec<_>) =
+            destinations.into_iter().partition(|d| config.dest_canvas(d) == Canvas::Main);
+        for dest in &skipped {
+            log::warn!("{}: el lienzo vertical todavía no está disponible en Windows", dest.name);
+        }
+        if main.is_empty() {
+            bail!(tr(
+                "En Windows sólo se puede emitir el lienzo principal por ahora.",
+                "On Windows only the main canvas can be streamed for now.",
+            ));
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let source: stream::FrameSource = Arc::new(move || weak.upgrade()?.main_frame());
+        let stream = Stream::start(config, &main, &self.inner.mixer, self.inner.workers.clone(), source)?;
+        log::info!(
+            "Emisión iniciada: {} · {}×{}@{} · {} {} kbps · audio {} kbps",
+            main.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "),
+            config.video.width, config.video.height, config.video.fps,
+            if stream.is_hardware() { "hardware" } else { "software" },
+            config.output.video_bitrate_kbps, config.output.audio_bitrate_kbps,
+        );
+        *slot = Some(stream);
+        Ok(())
     }
 
-    pub fn add_destination(&self, _dest: &Destination, _config: &Config) -> Result<()> {
-        bail!(unsupported())
+    pub fn add_destination(&self, dest: &Destination, config: &Config) -> Result<()> {
+        let slot = self.inner.stream.lock();
+        let Some(stream) = slot.as_ref() else { return Ok(()) };
+        if !dest.is_configured() {
+            bail!("{}: {}", dest.name, tr("falta el servidor o la clave", "missing server or stream key"));
+        }
+        super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
+        if config.dest_canvas(dest) != Canvas::Main {
+            bail!(tr(
+                "En Windows sólo se puede emitir el lienzo principal por ahora.",
+                "On Windows only the main canvas can be streamed for now.",
+            ));
+        }
+        stream.add(&dest.for_stream());
+        Ok(())
     }
 
-    pub fn remove_destination(&self, _id: u64) {}
+    pub fn remove_destination(&self, id: u64) {
+        let emptied = self.inner.stream.lock().as_ref().is_some_and(|stream| stream.remove(id));
+        if emptied {
+            self.stop_stream();
+        }
+    }
 
     pub fn resync_stream(&self) -> bool {
-        false
+        self.inner.stream.lock().as_ref().is_some_and(|stream| stream.resync(&self.inner.mixer))
     }
 
-    pub fn stop_stream(&self) {}
+    pub fn stop_stream(&self) {
+        let Some(stream) = self.inner.stream.lock().take() else { return };
+        let started = stream.started();
+        stream.stop(&self.inner.mixer);
+        log::info!("Emisión detenida tras {} s", started.elapsed().as_secs());
+    }
 
     pub fn start_record(&self, _config: &Config) -> Result<PathBuf> {
         bail!(unsupported())
@@ -388,12 +469,21 @@ impl Engine {
     }
 
     pub fn stats(&self) -> Stats {
-        Stats::default()
+        let mut stats = Stats::default();
+        if let Some(stream) = self.inner.stream.lock().as_ref() {
+            stats.streaming = true;
+            stats.stream_secs = stream.started().elapsed().as_secs();
+            stream.fill_stats(&mut stats, Canvas::Main);
+        }
+        stats
     }
 
-    pub fn wait_for_outputs(&self) {}
+    pub fn wait_for_outputs(&self) {
+        self.inner.workers.wait();
+    }
 
     pub fn shutdown(&self) {
+        self.stop_stream();
         let mut sessions = self.inner.audio.lock();
         drop((sessions.mic.take(), sessions.system.take()));
         drop(sessions);
@@ -419,12 +509,73 @@ mod tests {
     }
 
     #[test]
-    fn streaming_and_recording_report_unsupported() {
+    fn streaming_needs_a_destination_and_recording_is_unsupported() {
         let config = Config::default();
         let (engine, _preview) = Engine::new(&config);
         assert!(engine.start_stream(&config).is_err());
         assert!(engine.start_record(&config).is_err());
         assert!(!engine.is_streaming() && !engine.is_recording());
+    }
+
+    #[test]
+    fn the_vertical_canvas_alone_is_rejected() {
+        let mut config = config_with_display();
+        let mut dest = Destination::new(crate::config::Platform::Custom);
+        dest.enabled = true;
+        dest.server = "rtmp://127.0.0.1:1/live".into();
+        dest.key = "k".into();
+        dest.canvas = Canvas::Vertical;
+        config.vertical.enabled = true;
+        config.destinations = vec![dest];
+        let (engine, _preview) = Engine::new(&config);
+        let error = engine.start_stream(&config);
+        assert!(error.is_err() && !engine.is_streaming());
+    }
+
+    /// Emite 6 s a un servidor RTMP local (ffmpeg en modo escucha) y comprueba lo recibido.
+    #[test]
+    #[ignore = "necesita pantalla, micrófono y ffmpeg: cargo test -- --ignored"]
+    fn streams_the_screen_and_the_microphone_to_a_local_rtmp_server() {
+        let dir = std::env::temp_dir().join("midulive-stream-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("received.flv");
+        let _ = std::fs::remove_file(&out);
+        let mut server = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-listen", "1", "-i", "rtmp://127.0.0.1:19351/live/test", "-c", "copy"])
+            .arg(&out)
+            .spawn()
+            .expect("ffmpeg en el PATH");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let mut config = config_with_display();
+        config.video.width = 1280;
+        config.video.height = 720;
+        let mut dest = Destination::new(crate::config::Platform::Custom);
+        dest.enabled = true;
+        dest.server = "rtmp://127.0.0.1:19351/live".into();
+        dest.key = "test".into();
+        config.destinations = vec![dest];
+        let (engine, _preview) = Engine::new(&config);
+        engine.apply_audio(&config.audio);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        engine.start_stream(&config).expect("emitir");
+        assert!(engine.is_streaming());
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        let stats = engine.stats();
+        assert!(stats.streaming && stats.frames_encoded > 100, "{stats:?}");
+        engine.stop_stream();
+        engine.wait_for_outputs();
+        engine.shutdown();
+        let _ = server.wait();
+        let probe = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames", "-of", "default=nw=1"])
+            .arg(&out)
+            .output()
+            .expect("ffprobe");
+        let text = String::from_utf8_lossy(&probe.stdout).to_string();
+        assert!(text.contains("codec_name=h264") && text.contains("width=1280"), "{text}");
+        assert!(text.contains("codec_name=aac"), "{text}");
+        let frames: u32 = text.lines().find_map(|l| l.strip_prefix("nb_read_frames=")?.parse().ok()).unwrap_or(0);
+        assert!(frames > 100, "solo {frames} fotogramas: {text}");
     }
 
     #[test]
