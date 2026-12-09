@@ -64,3 +64,16 @@ mod disk_tests {
         
     }
 }
+
+/// Tiempo de CPU (usuario + núcleo) que lleva gastado este proceso, en segundos.
+pub fn process_cpu_secs() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut create, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: el pseudo-identificador del proceso actual no se cierra; las estructuras son locales.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut create, &mut exit, &mut kernel, &mut user) }.is_err() {
+        return 0.0;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) as f64;
+    (ticks(kernel) + ticks(user)) / 1e7
+}

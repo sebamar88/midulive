@@ -1322,6 +1322,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Mide la CPU del proceso grabando 1080p60: `cargo test cpu_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark: necesita pantalla"]
+    fn cpu_cost_of_recording_1080p60() {
+        for (name, extra) in [("solo pantalla", false), ("pantalla + texto + cuenta atrás + chat de prueba", true)] {
+            let dir = std::env::temp_dir().join("midulive-bench");
+            let mut config = config_with_display();
+            config.video.width = 1920;
+            config.video.height = 1080;
+            config.video.fps = 60;
+            config.output.video_bitrate_kbps = 8000;
+            config.output.record_dir = dir.to_string_lossy().into_owned();
+            if extra {
+                let mut text = Source::new("Texto", SourceKind::Text { text: "Hola directo".into(), size: 64.0, rgb: 0xFFFFFF }, (400, 100));
+                (text.x, text.y, text.w, text.h) = (50.0, 50.0, 400.0, 100.0);
+                let countdown = Source::new("Cuenta", SourceKind::Countdown(Default::default()), (400, 100));
+                config.active_scene_mut().sources.extend([text, countdown]);
+            }
+            let (engine, _preview) = Engine::new(&config);
+            engine.set_preview_size(Canvas::Main, 960, 540);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            engine.start_record(&config).expect("grabar");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let (cpu0, t0, f0) = (platform::system::process_cpu_secs(), std::time::Instant::now(), engine.stats().frames_encoded);
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            let (cpu1, secs, f1) = (platform::system::process_cpu_secs(), t0.elapsed().as_secs_f64(), engine.stats().frames_encoded);
+            let stats = engine.stats();
+            println!("{name}: {:.0}% de un núcleo (de 1600% en 16 hilos), {:.1} fps codificados, codificador de hardware: {}, pantalla {:?}", (cpu1 - cpu0) / secs * 100.0, (f1 - f0) as f64 / secs, engine.inner.stream.lock().as_ref().is_some_and(Stream::is_hardware), platform::cg::main_display_size());
+            engine.stop_record();
+            engine.wait_for_outputs();
+            engine.shutdown();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn without_display_sources_nothing_is_captured() {
         let (engine, _preview) = Engine::new(&Config::default());
