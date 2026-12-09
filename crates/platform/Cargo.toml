@@ -36,6 +36,7 @@ objc2-vision = { version = "0.3", features = ["objc2-core-video", "objc2-core-fo
 objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "Foundation",
     "Graphics_Capture",
@@ -45,7 +46,10 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
