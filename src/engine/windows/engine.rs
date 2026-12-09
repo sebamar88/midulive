@@ -3,7 +3,7 @@
 
 pub use super::stats::{FrameHealth, Levels, Stats};
 
-use super::audio::Mixer;
+use super::audio::{AudioInput, Mixer};
 use super::capture::{CaptureKey, FrameSlot};
 use super::sys::{PixelBuffer, is_black};
 use crate::config::{
@@ -13,6 +13,7 @@ use crate::config::{
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
+use platform::audio::AudioCapture;
 use platform::capture::CaptureSession;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,8 +32,17 @@ enum Command {
     Flush(std::sync::mpsc::Sender<()>),
 }
 
+/// Capturas de audio abiertas: el micrófono con el dispositivo pedido (`None` = el predeterminado)
+/// y el audio del sistema.
+#[derive(Default)]
+struct AudioSessions {
+    mic: Option<(Option<String>, AudioCapture)>,
+    system: Option<AudioCapture>,
+}
+
 struct Inner {
     mixer: Arc<Mixer>,
+    audio: Mutex<AudioSessions>,
     chat_messages: Mutex<Arc<Vec<ChatMessage>>>,
     preview_visible: Mutex<bool>,
     scene: Mutex<Arc<Scene>>,
@@ -45,6 +55,25 @@ struct Inner {
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
+}
+
+/// Abre una captura de audio que alimenta `input`. Si falla, lo deja en el registro y sigue sin ella.
+fn open_audio(device: Option<&str>, loopback: bool, input: &Arc<AudioInput>) -> Option<AudioCapture> {
+    let input = input.clone();
+    match AudioCapture::start(device, loopback, move |samples, _| input.push_interleaved(samples, 2, None)) {
+        Ok(capture) => Some(capture),
+        Err(e) => {
+            log::warn!("No se pudo abrir el audio ({}): {e}", if loopback { "sistema" } else { "micrófono" });
+            None
+        }
+    }
+}
+
+/// Cierra una captura fuera del hilo que llama: soltarla espera a su hilo.
+fn close(capture: Option<AudioCapture>) {
+    if let Some(capture) = capture {
+        platform::process::spawn_detached("midulive-close-capture", move || drop(capture));
+    }
 }
 
 fn unsupported() -> anyhow::Error {
@@ -159,6 +188,7 @@ impl Engine {
         }
         let inner = Arc::new(Inner {
             mixer: Mixer::start(),
+            audio: Mutex::default(),
             chat_messages: Mutex::default(),
             preview_visible: Mutex::default(),
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
@@ -215,8 +245,60 @@ impl Engine {
         }
     }
 
-    pub fn apply_audio(&self, _audio: &AudioSettings) {}
-    pub fn check_audio_devices(&self) {}
+    pub fn apply_audio(&self, audio: &AudioSettings) {
+        let mixer = &self.inner.mixer;
+        mixer.mic.set_volume(audio.mic_volume);
+        mixer.mic.set_muted(audio.mic_muted);
+        mixer.mic.set_voice_processing(audio.voice_processing);
+        mixer.system.set_volume(audio.system_volume);
+        mixer.system.set_muted(audio.system_muted);
+        let mut sessions = self.inner.audio.lock();
+        let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
+        let have_mic = sessions.mic.as_ref().map(|(device, _)| device.clone());
+        if want_mic != have_mic {
+            close(sessions.mic.take().map(|(_, capture)| capture));
+            mixer.mic.clear();
+            if let Some(device) = want_mic {
+                sessions.mic = open_audio(device.as_deref(), false, &mixer.mic).map(|capture| (device, capture));
+            }
+        }
+        if audio.system_enabled != sessions.system.is_some() {
+            close(sessions.system.take());
+            mixer.system.clear();
+            if audio.system_enabled {
+                sessions.system = open_audio(None, true, &mixer.system);
+            }
+        }
+    }
+
+    /// Reabre el micrófono y el audio del sistema si el dispositivo se desconectó o si siguen al
+    /// predeterminado y este cambió. Las consultas a WASAPI se hacen fuera del cerrojo.
+    pub fn check_audio_devices(&self) {
+        let mixer = &self.inner.mixer;
+        let (mic, system) = {
+            let sessions = self.inner.audio.lock();
+            (
+                sessions.mic.as_ref().map(|(wanted, capture)| (wanted.clone(), capture.is_alive(), capture.device_id().to_string())),
+                sessions.system.as_ref().map(|capture| (capture.is_alive(), capture.device_id().to_string())),
+            )
+        };
+        let default_id = |capture: bool| platform::audio::default_device(capture).map(|device| device.id);
+        let stale_mic = mic.filter(|(wanted, alive, id)| !alive || (wanted.is_none() && default_id(true).is_some_and(|d| d != *id)));
+        let stale_system = system.filter(|(alive, id)| !alive || default_id(false).is_some_and(|d| d != *id));
+        let mut sessions = self.inner.audio.lock();
+        if let Some((wanted, _, _)) = stale_mic
+            && sessions.mic.as_ref().is_some_and(|(current, _)| *current == wanted)
+        {
+            close(sessions.mic.take().map(|(_, capture)| capture));
+            mixer.mic.clear();
+            sessions.mic = open_audio(wanted.as_deref(), false, &mixer.mic).map(|capture| (wanted, capture));
+        }
+        if stale_system.is_some() && sessions.system.is_some() {
+            close(sessions.system.take());
+            mixer.system.clear();
+            sessions.system = open_audio(None, true, &mixer.system);
+        }
+    }
 
     pub fn frame_health(&self, scene: &Scene) -> Vec<(u64, FrameHealth)> {
         visible_displays(scene)
@@ -294,7 +376,15 @@ impl Engine {
     }
 
     pub fn levels(&self) -> Levels {
-        Levels::default()
+        let mixer = &self.inner.mixer;
+        Levels {
+            mic: mixer.mic.take_peak(),
+            system: mixer.system.take_peak(),
+            master: mixer.take_master_peak(),
+            mic_live: mixer.mic.is_live(),
+            system_live: mixer.system.is_live(),
+            mic_clipping: mixer.mic.clipping(),
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -304,6 +394,9 @@ impl Engine {
     pub fn wait_for_outputs(&self) {}
 
     pub fn shutdown(&self) {
+        let mut sessions = self.inner.audio.lock();
+        drop((sessions.mic.take(), sessions.system.take()));
+        drop(sessions);
         *self.inner.scene.lock() = Arc::new(Scene::new(""));
         self.inner.sync();
         self.inner.flush();
@@ -349,6 +442,33 @@ mod tests {
         let (engine, _preview) = Engine::new(&config);
         engine.inner.flush();
         assert!(engine.inner.slots.lock().is_empty());
+    }
+
+    #[test]
+    fn disabled_audio_opens_nothing() {
+        let (engine, _preview) = Engine::new(&Config::default());
+        engine.apply_audio(&AudioSettings { mic_enabled: false, system_enabled: false, ..AudioSettings::default() });
+        let sessions = engine.inner.audio.lock();
+        assert!(sessions.mic.is_none() && sessions.system.is_none());
+    }
+
+    #[test]
+    fn an_unknown_microphone_leaves_no_session_and_does_not_panic() {
+        let (engine, _preview) = Engine::new(&Config::default());
+        engine.apply_audio(&AudioSettings { mic_device: Some("no-existe".into()), ..AudioSettings::default() });
+        assert!(engine.inner.audio.lock().mic.is_none());
+        engine.check_audio_devices();
+    }
+
+    #[test]
+    #[ignore = "necesita un micrófono: cargo test -- --ignored"]
+    fn the_default_microphone_feeds_the_mixer() {
+        let (engine, _preview) = Engine::new(&Config::default());
+        engine.apply_audio(&AudioSettings::default());
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(engine.levels().mic_live);
+        engine.shutdown();
+        assert!(engine.inner.audio.lock().mic.is_none());
     }
 
     #[test]

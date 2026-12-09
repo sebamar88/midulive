@@ -67,16 +67,21 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
     Vec::new()
 }
 
+fn info(device: platform::audio::Device) -> DeviceInfo {
+    DeviceInfo { id: device.id, name: device.name }
+}
+
 pub fn list_microphones() -> Vec<DeviceInfo> {
-    Vec::new()
+    platform::audio::list_devices(true).into_iter().map(info).collect()
 }
 
 pub fn default_microphone() -> Option<DeviceInfo> {
-    None
+    platform::audio::default_device(true).map(info)
 }
 
-pub fn name_from_unique_id(_id: &str) -> Option<String> {
-    None
+/// Nombre legible del micrófono con ese identificador, si sigue conectado.
+pub fn name_from_unique_id(id: &str) -> Option<String> {
+    list_microphones().into_iter().find(|device| device.id == id).map(|device| device.name)
 }
 
 #[cfg(test)]
@@ -84,10 +89,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_cameras_or_microphones_is_not_an_error() {
+    fn no_cameras_is_not_an_error() {
         assert!(list_cameras().is_empty());
-        assert!(list_microphones().is_empty());
-        assert_eq!(default_microphone(), None);
+    }
+
+    #[test]
+    fn the_default_microphone_is_listed_and_named() {
+        if let Some(default) = default_microphone() {
+            assert!(list_microphones().contains(&default));
+            assert_eq!(name_from_unique_id(&default.id), Some(default.name));
+        }
+        assert_eq!(name_from_unique_id("no-existe"), None);
     }
 
     #[test]
