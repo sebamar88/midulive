@@ -1,7 +1,6 @@
 pub mod audio;
 #[cfg(target_os = "macos")]
 pub mod browser;
-#[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(target_os = "macos")]
 pub mod compositor;
@@ -20,7 +19,6 @@ pub mod recorder;
 pub mod rtmp;
 #[cfg(target_os = "macos")]
 pub mod segment;
-#[cfg(target_os = "macos")]
 pub mod sys;
 #[cfg(target_os = "macos")]
 pub mod video_encoder;

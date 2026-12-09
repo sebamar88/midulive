@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn alerts_stay_out_of_the_common_frame() {
-        platform::pool(|| {
+        ::platform::pool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             comp.set_canvas(1920, 1080);
             let scene = scene();
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn test_alerts_are_preview_only_and_ignore_the_filters() {
-        platform::pool(|| {
+        ::platform::pool(|| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
             comp.set_canvas(1920, 1080);
             let mut scene = scene();

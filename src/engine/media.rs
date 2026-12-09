@@ -127,7 +127,7 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
         } else if !with_video && !has_audio {
             wait_inactive(origin, duration, active, cancelled)
         } else {
-            platform::pool(|| match open(&asset, start, with_video) {
+            ::platform::pool(|| match open(&asset, start, with_video) {
                 Some(pass) => run_pass(&pass, origin, audio_from, slot, control, cancelled, active, with_video),
                 None => PassEnd::Finished { produced: false },
             })
@@ -259,7 +259,7 @@ fn run_pass(
         }
         // Un pool por vuelta: lo que AVFoundation autolibera al leer muestras se
         // suelta enseguida y no se acumula durante toda la pasada (vídeos largos).
-        let Some(wake) = platform::pool(|| {
+        let Some(wake) = ::platform::pool(|| {
             let elapsed = origin.elapsed();
             // Audio: se entrega lo que cae antes de `elapsed + AUDIO_LEAD`.
             let horizon = elapsed + AUDIO_LEAD;
