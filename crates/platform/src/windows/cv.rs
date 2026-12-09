@@ -1,6 +1,7 @@
-//! Fotogramas de vídeo en memoria. En Windows son búferes BGRA en CPU: el
-//! compositor D3D11 los sustituirá por texturas cuando exista.
+//! Fotogramas de vídeo. Pueden estar en memoria (BGRA) o en una textura de la GPU; los de la GPU solo
+//! bajan a memoria si alguien los lee con `lock_read`.
 
+use super::gpu::GpuImage;
 use std::sync::Arc;
 
 /// Código del formato BGRA de 8 bits (`'BGRA'`), el mismo valor que usa CoreVideo.
@@ -11,8 +12,13 @@ pub const PIXEL_FORMAT_BGRA: u32 = 0x4247_5241;
 pub struct PixelBuffer {
     width: usize,
     height: usize,
-    stride: usize,
-    data: Arc<[u8]>,
+    storage: Storage,
+}
+
+#[derive(Clone, Debug)]
+enum Storage {
+    Cpu { stride: usize, data: Arc<[u8]> },
+    Gpu(Arc<GpuImage>),
 }
 
 impl PixelBuffer {
@@ -20,7 +26,28 @@ impl PixelBuffer {
     pub fn from_bgra(width: usize, height: usize, stride: usize, data: Vec<u8>) -> Option<Self> {
         let row_ok = stride >= width.checked_mul(4)?;
         let size_ok = stride.checked_mul(height).is_some_and(|needed| data.len() >= needed);
-        (row_ok && size_ok).then(|| Self { width, height, stride, data: data.into() })
+        (row_ok && size_ok).then(|| Self { width, height, storage: Storage::Cpu { stride, data: data.into() } })
+    }
+
+    /// Un fotograma que vive en la GPU.
+    pub fn from_gpu(image: GpuImage) -> Self {
+        Self { width: image.width, height: image.height, storage: Storage::Gpu(Arc::new(image)) }
+    }
+
+    /// La textura, si el fotograma está en la GPU.
+    pub fn gpu_image(&self) -> Option<&Arc<GpuImage>> {
+        match &self.storage {
+            Storage::Gpu(image) => Some(image),
+            Storage::Cpu { .. } => None,
+        }
+    }
+
+    /// Los píxeles y el paso entre filas; un fotograma de la GPU se baja la primera vez.
+    fn bytes(&self) -> Option<(&[u8], usize)> {
+        match &self.storage {
+            Storage::Cpu { stride, data } => Some((data, *stride)),
+            Storage::Gpu(image) => image.cpu_bytes().map(|bytes| (bytes, self.width * 4)),
+        }
     }
 
     pub fn width(&self) -> usize {
@@ -33,15 +60,20 @@ impl PixelBuffer {
 
     /// Identifica el contenido: dos clones del mismo fotograma comparten identificador.
     pub fn id(&self) -> usize {
-        self.data.as_ptr() as usize
+        match &self.storage {
+            Storage::Cpu { data, .. } => data.as_ptr() as usize,
+            Storage::Gpu(image) => Arc::as_ptr(image) as usize,
+        }
     }
 
     /// Los píxeles BGRA sin relleno al final de cada fila (`width * 4` bytes por fila).
     pub fn to_tight_bgra(&self) -> Vec<u8> {
         let row = self.width * 4;
         let mut out = Vec::with_capacity(row * self.height);
-        for y in 0..self.height {
-            out.extend_from_slice(&self.data[y * self.stride..y * self.stride + row]);
+        if let Some((data, stride)) = self.bytes() {
+            for y in 0..self.height {
+                out.extend_from_slice(&data[y * stride..y * stride + row]);
+            }
         }
         out
     }
@@ -55,7 +87,8 @@ impl PixelBuffer {
     }
 
     pub fn lock_read(&self) -> Option<ReadLock<'_>> {
-        Some(ReadLock { buffer: self })
+        let (data, stride) = self.bytes()?;
+        Some(ReadLock { data, stride })
     }
 }
 
@@ -65,12 +98,13 @@ pub struct Plane<'a> {
 }
 
 pub struct ReadLock<'a> {
-    buffer: &'a PixelBuffer,
+    data: &'a [u8],
+    stride: usize,
 }
 
 impl ReadLock<'_> {
     pub fn plane(&self, index: usize) -> Option<Plane<'_>> {
-        (index == 0).then_some(Plane { data: &self.buffer.data, stride: self.buffer.stride })
+        (index == 0).then_some(Plane { data: self.data, stride: self.stride })
     }
 }
 

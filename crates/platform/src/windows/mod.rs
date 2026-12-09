@@ -10,6 +10,7 @@ pub mod camera;
 pub mod capture;
 pub mod cg;
 pub mod cv;
+pub mod gpu;
 pub mod input;
 pub mod iokit;
 pub mod process;
