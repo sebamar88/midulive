@@ -60,6 +60,11 @@ impl Layer {
         layer
     }
 
+    /// Un fotograma entero (`size` es el del lienzo en que se pinta).
+    pub fn frame(frame: PixelBuffer, size: (f32, f32)) -> Self {
+        Self { content: Content::Frame(frame), x: 0.0, y: 0.0, w: size.0, h: size.1, opacity: 1.0, region: FULL_REGION, shape: None, shadow: None }
+    }
+
     pub fn color(rgb: u32, rect: (f32, f32, f32, f32), opacity: f32) -> Self {
         Self {
             content: Content::Color(rgb),

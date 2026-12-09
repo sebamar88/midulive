@@ -3,6 +3,8 @@
 
 pub use super::stats::{FrameHealth, Levels, Stats};
 
+#[path = "alert.rs"]
+mod alert;
 #[path = "card.rs"]
 mod card;
 #[path = "chat.rs"]
@@ -80,6 +82,8 @@ struct Inner {
     native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
     /// Mensaje del chat que enseñan las fuentes «Chat individual».
     chat: Mutex<chat::ChatState>,
+    /// La alerta de Twitch que se ve: solo en la vista previa, no en la salida.
+    alert: Mutex<chat::ChatState<TwitchAlert>>,
     /// Dónde queda la tarjeta de ese mensaje en el lienzo principal, ya reposada.
     chat_rect: Mutex<Option<card::Rect>>,
     /// Fuentes «Chat» que se ven, y los mensajes y el «en directo» con que se pusieron al día.
@@ -279,6 +283,40 @@ impl Inner {
         Some(layers)
     }
 
+    /// Capas de las fuentes «Alertas de Twitch», en coordenadas del lienzo. No van en la salida
+    /// común: solo se ponen sobre lo que se enseña en la vista previa.
+    fn alert_layers(&self, scene: &Scene) -> Vec<compose::Layer> {
+        let Some((alert, pose)) = self.alert.lock().shown(std::time::Instant::now()) else { return Vec::new() };
+        let mut layers = Vec::new();
+        for source in &scene.sources {
+            let SourceKind::TwitchAlerts(style) = &source.kind else { continue };
+            if !source.visible || source.w < 1.0 || source.h < 1.0 || !(alert.test || style.shows(alert.event)) {
+                continue;
+            }
+            let key = alert::fingerprint(&alert, style, source.w);
+            let Some(frame) = self.cached_frame(source.id, key, || alert::render_card(&alert, style, source.w)) else {
+                continue;
+            };
+            self.native_sizes.lock().insert(source.id, (frame.width() as f32, frame.height() as f32));
+            layers.extend(alert::layers(source, style, frame, pose));
+        }
+        layers
+    }
+
+    /// `frame` con las alertas de Twitch encima.
+    fn with_alerts(&self, frame: PixelBuffer, scene: &Scene) -> PixelBuffer {
+        let alerts = self.alert_layers(scene);
+        if alerts.is_empty() {
+            return frame;
+        }
+        let video = self.video.lock().clone();
+        let (w, h) = (frame.width(), frame.height());
+        let k = w as f32 / video.width.max(1) as f32;
+        let mut layers = vec![compose::Layer::frame(frame.clone(), (w as f32, h as f32))];
+        layers.extend(alerts.iter().map(|layer| layer.scaled(k)));
+        compose::render(&layers, w, h, 0).unwrap_or(frame)
+    }
+
     /// La tarjeta de una fuente: se vuelve a dibujar solo cuando cambia su clave.
     fn cached_card(&self, id: u64, key: String, build: impl FnOnce() -> Option<card::Card>) -> Option<PixelBuffer> {
         self.cached_frame(id, key, || build().and_then(|card| card::rasterize(&card)))
@@ -299,7 +337,8 @@ impl Inner {
     /// ¿Hay fuentes que cambian solas (cuenta atrás)? Con ellas la vista previa se refresca sin capturas.
     fn has_animation(&self) -> bool {
         let countdown = self.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Countdown(_)));
-        countdown || self.chat.lock().animating(std::time::Instant::now()) || self.update_feeds()
+        let now = std::time::Instant::now();
+        countdown || self.chat.lock().animating(now) || self.alert.lock().animating(now) || self.update_feeds()
     }
 
     fn image(&self, path: &str) -> Option<PixelBuffer> {
@@ -362,6 +401,7 @@ impl Engine {
             mixer: Mixer::start(),
             audio: Mutex::default(),
             chat_messages: Mutex::default(),
+            alert: Mutex::default(),
             preview_visible: Mutex::default(),
             scene: Mutex::new(Arc::new(config.active_scene().clone())),
             fps: Mutex::new(config.video.fps),
@@ -416,7 +456,9 @@ impl Engine {
     pub fn set_chat_highlight(&self, chat: Option<ChatHighlight>) {
         self.inner.chat.lock().set(chat.map(Arc::new), std::time::Instant::now());
     }
-    pub fn set_twitch_alert(&self, _alert: Option<TwitchAlert>) {}
+    pub fn set_twitch_alert(&self, alert: Option<TwitchAlert>) {
+        self.inner.alert.lock().set(alert.map(Arc::new), std::time::Instant::now());
+    }
 
     pub fn set_scene(&self, scene: &Scene) {
         *self.inner.scene.lock() = Arc::new(scene.clone());
@@ -526,14 +568,15 @@ impl Engine {
         if inner.stream.lock().is_some()
             && let Some(frame) = inner.last_output.lock().clone()
         {
-            return Some(frame);
+            return Some(inner.with_alerts(frame, &inner.scene.lock().clone()));
         }
         let video = inner.video.lock().clone();
-        let (pw, ph) = *inner.preview_size.lock();
+        let (pw, _) = *inner.preview_size.lock();
         // Mismo aspecto que el lienzo; sin tamaño pedido todavía, la mitad.
         let width = if pw == 0 { video.width / 2 } else { pw.min(video.width) }.max(2) & !1;
         let height = ((u64::from(width) * u64::from(video.height) / u64::from(video.width.max(1))) as u32).max(2) & !1;
-        inner.compose_main(width as usize, height as usize)
+        let frame = inner.compose_main(width as usize, height as usize)?;
+        Some(inner.with_alerts(frame, &inner.scene.lock().clone()))
     }
 
     pub fn set_preview_size(&self, canvas: Canvas, width: u32, height: u32) {
@@ -875,6 +918,34 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(after > 0 && after < before / 2, "antes {before}, después {after}");
+    }
+
+    #[test]
+    fn a_twitch_alert_shows_in_the_preview_but_never_in_the_output_frame() {
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        let mut alerts = Source::new("Alertas", SourceKind::TwitchAlerts(Default::default()), (640, 360));
+        (alerts.x, alerts.y, alerts.w, alerts.h) = (0.0, 0.0, 640.0, 360.0);
+        config.active_scene_mut().sources = vec![alerts];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 640, 360);
+        assert_eq!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()), 0);
+        let alert = crate::config::TwitchAlert { key: 1, name: "midudev".into(), color: 0xFF4500, title: "Suscripción".into(), ..Default::default() };
+        engine.set_twitch_alert(Some(alert.clone()));
+        assert!(engine.inner.has_animation(), "entra animada");
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        assert!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()) > 2000, "la alerta se ve en la vista previa");
+        assert_eq!(lit_pixels(&engine.inner.output_frame().unwrap()), 0, "la salida común no la lleva");
+        // Una alerta que la fuente no muestra (filtro) tampoco aparece, salvo las de prueba.
+        let mut filtered = config.clone();
+        let SourceKind::TwitchAlerts(style) = &mut filtered.active_scene_mut().sources[0].kind else { unreachable!() };
+        style.subscriptions = false;
+        engine.set_scene(filtered.active_scene());
+        assert_eq!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()), 0);
+        engine.set_twitch_alert(Some(crate::config::TwitchAlert { key: 2, test: true, ..alert }));
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        assert!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()) > 2000, "la prueba ignora los filtros");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use super::card::{Card, CardImage, Fill, Rect, rasterize};
 use super::compose::{Content, FULL_REGION, Layer, Shape};
-use crate::config::{ChatHighlight, ChatOverlayStyle, Source};
+use crate::config::{ChatHighlight, ChatOverlayStyle, Source, TwitchAlert};
 use crate::engine::sys::PixelBuffer;
 use platform::text::{self, TextStyle};
 use std::sync::Arc;
@@ -58,21 +58,43 @@ impl ChatPose {
     }
 }
 
+/// Lo que se puede mostrar con la animación del chat: se distingue por su clave.
+pub trait Keyed: PartialEq {
+    fn key(&self) -> u64;
+}
+
+impl Keyed for ChatHighlight {
+    fn key(&self) -> u64 {
+        self.key
+    }
+}
+
+impl Keyed for TwitchAlert {
+    fn key(&self) -> u64 {
+        self.key
+    }
+}
+
 /// El mensaje que se muestra y el que se está yendo.
-#[derive(Default)]
-pub struct ChatState {
-    chat: Option<Arc<ChatHighlight>>,
+pub struct ChatState<T = ChatHighlight> {
+    chat: Option<Arc<T>>,
     /// Cuándo empieza a entrar ese mensaje (al acabar de irse el anterior).
     since: Option<Instant>,
     /// Mensaje que se está yendo, desde cuándo y dónde estaba.
-    leaving: Option<(Arc<ChatHighlight>, Instant, ChatPose)>,
+    leaving: Option<(Arc<T>, Instant, ChatPose)>,
 }
 
-impl ChatState {
+impl<T> Default for ChatState<T> {
+    fn default() -> Self {
+        Self { chat: None, since: None, leaving: None }
+    }
+}
+
+impl<T: Keyed> ChatState<T> {
     /// Cambia el mensaje (o lo quita). Si sólo cambia lo demás del mismo mensaje (llega su
     /// avatar), no vuelve a animarse.
-    pub fn set(&mut self, chat: Option<Arc<ChatHighlight>>, now: Instant) {
-        let same_message = matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key == new.key);
+    pub fn set(&mut self, chat: Option<Arc<T>>, now: Instant) {
+        let same_message = matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key() == new.key());
         if self.chat != chat && !same_message {
             let pose = self.entrance(now);
             if let Some(old) = self.chat.take().filter(|_| pose.opacity > 0.0) {
@@ -89,7 +111,7 @@ impl ChatState {
     }
 
     /// El mensaje que toca pintar y dónde: el que se está yendo o, en cuanto deja el sitio, el actual.
-    pub fn shown(&self, now: Instant) -> Option<(Arc<ChatHighlight>, ChatPose)> {
+    pub fn shown(&self, now: Instant) -> Option<(Arc<T>, ChatPose)> {
         if let Some((chat, since, from)) = &self.leaving
             && let Some(pose) = from.leaving(now.saturating_duration_since(*since))
         {
