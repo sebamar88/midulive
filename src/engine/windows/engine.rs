@@ -9,6 +9,8 @@ mod card;
 mod chat;
 #[path = "compose.rs"]
 mod compose;
+#[path = "feed.rs"]
+mod feed;
 #[path = "scale.rs"]
 mod scale;
 pub use card::countdown_size;
@@ -54,6 +56,13 @@ struct AudioSessions {
     system: Option<AudioCapture>,
 }
 
+#[derive(Default)]
+struct FeedSet {
+    feeds: HashMap<u64, feed::Feed>,
+    messages: Arc<Vec<ChatMessage>>,
+    live: bool,
+}
+
 struct Inner {
     mixer: Arc<Mixer>,
     audio: Mutex<AudioSessions>,
@@ -73,6 +82,8 @@ struct Inner {
     chat: Mutex<chat::ChatState>,
     /// Dónde queda la tarjeta de ese mensaje en el lienzo principal, ya reposada.
     chat_rect: Mutex<Option<card::Rect>>,
+    /// Fuentes «Chat» que se ven, y los mensajes y el «en directo» con que se pusieron al día.
+    feeds: Mutex<FeedSet>,
     /// Tamaño al que se pinta la vista previa.
     preview_size: Mutex<(u32, u32)>,
     /// Tarjetas ya dibujadas (texto, cuenta atrás…) con la clave de lo que las produjo.
@@ -229,8 +240,35 @@ impl Inner {
         }
     }
 
-    /// Capas de las fuentes que no son una sola imagen: el chat individual.
+    /// Pone al día las fuentes «Chat» con los últimos mensajes y quita las que ya no están en la
+    /// escena. Devuelve si alguna sigue ocupada (entrando, o preparando una columna).
+    fn update_feeds(&self) -> bool {
+        let scene = self.scene.lock().clone();
+        let live = self.stream.lock().is_some();
+        let messages = self.chat_messages.lock().clone();
+        let mut set = self.feeds.lock();
+        let changed = live != set.live || !Arc::ptr_eq(&messages, &set.messages);
+        set.messages = messages.clone();
+        set.live = live;
+        set.feeds.retain(|id, _| scene.sources.iter().any(|s| s.id == *id && s.visible && matches!(s.kind, SourceKind::ChatFeed(_))));
+        let mut busy = false;
+        for feed in set.feeds.values_mut() {
+            feed.update(&messages, live, changed);
+            busy |= feed.busy();
+        }
+        busy
+    }
+
+    /// Capas de las fuentes que no son una sola imagen: el chat individual y el «Chat».
     fn special_layers(&self, source: &Source, canvas: (f32, f32)) -> Option<Vec<compose::Layer>> {
+        if let SourceKind::ChatFeed(style) = &source.kind {
+            let live = self.stream.lock().is_some();
+            let mut set = self.feeds.lock();
+            let feed = set.feeds.entry(source.id).or_insert_with(|| feed::Feed::new(style));
+            let mut layers = Vec::new();
+            feed.draw(source, style, live, &mut layers);
+            return Some(layers);
+        }
         let SourceKind::Chat(style) = &source.kind else { return None };
         let (chat, pose) = self.chat.lock().shown(std::time::Instant::now())?;
         let key = chat::fingerprint(&chat, source.w, style.size);
@@ -261,7 +299,7 @@ impl Inner {
     /// ¿Hay fuentes que cambian solas (cuenta atrás)? Con ellas la vista previa se refresca sin capturas.
     fn has_animation(&self) -> bool {
         let countdown = self.scene.lock().sources.iter().any(|s| s.visible && matches!(s.kind, SourceKind::Countdown(_)));
-        countdown || self.chat.lock().animating(std::time::Instant::now())
+        countdown || self.chat.lock().animating(std::time::Instant::now()) || self.update_feeds()
     }
 
     fn image(&self, path: &str) -> Option<PixelBuffer> {
@@ -272,6 +310,7 @@ impl Inner {
     fn compose_main(&self, width: usize, height: usize) -> Option<PixelBuffer> {
         let scene = self.scene.lock().clone();
         let video = self.video.lock().clone();
+        self.update_feeds();
         // Lo vuelve a poner la fuente del chat si hay mensaje que enseñar.
         *self.chat_rect.lock() = None;
         let layers = compose::layers_for(
@@ -333,6 +372,7 @@ impl Engine {
             native_sizes: Mutex::default(),
             chat: Mutex::default(),
             chat_rect: Mutex::default(),
+            feeds: Mutex::default(),
             preview_size: Mutex::default(),
             cards: Mutex::default(),
             last_output: Mutex::default(),
@@ -794,6 +834,47 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert_eq!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()), 0, "ya se fue");
         assert!(engine.chat_rect(Canvas::Main).is_none());
+    }
+
+    fn wait_for_pixels(engine: &Engine, want: bool) -> PixelBuffer {
+        let start = std::time::Instant::now();
+        loop {
+            let frame = engine.preview_frame(Canvas::Main).unwrap();
+            if (lit_pixels(&frame) > 500) == want || start.elapsed() > std::time::Duration::from_secs(20) {
+                return frame;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_chat_feed_shows_samples_when_idle_and_the_real_messages_when_live_data_arrives() {
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        let mut feed = Source::new("Chat", SourceKind::ChatFeed(Default::default()), (400, 300));
+        (feed.x, feed.y, feed.w, feed.h) = (20.0, 20.0, 400.0, 300.0);
+        config.active_scene_mut().sources = vec![feed];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 640, 360);
+        assert!(lit_pixels(&wait_for_pixels(&engine, true)) > 500, "los mensajes de ejemplo se ven");
+        assert!(engine.inner.has_animation() || !engine.inner.feeds.lock().feeds.is_empty());
+        engine.set_chat_messages(vec![ChatMessage {
+            platform: crate::config::Platform::Twitch,
+            content: ChatHighlight { key: 100, name: "real".into(), color: 0x00FF00, text: "mensaje real".into(), ..Default::default() },
+        }]);
+        // Los de ejemplo dejan paso al mensaje real: sigue habiendo imagen, ahora más pequeña.
+        let before = lit_pixels(&engine.preview_frame(Canvas::Main).unwrap());
+        let start = std::time::Instant::now();
+        let mut after = before;
+        while start.elapsed() < std::time::Duration::from_secs(20) {
+            after = lit_pixels(&engine.preview_frame(Canvas::Main).unwrap());
+            if after < before / 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(after > 0 && after < before / 2, "antes {before}, después {after}");
     }
 
     #[test]

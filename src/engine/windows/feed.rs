@@ -1,0 +1,589 @@
+//! Fuente «Chat»: los últimos mensajes en columna; los nuevos entran por abajo. Equivale a
+//! `compositor/chat_feed.rs` de macOS.
+//!
+//! Cada mensaje se rasteriza una sola vez, en un hilo aparte, y los que caben se juntan en una
+//! imagen. Quieta es una capa más; cuando llegan mensajes, el compositor sólo desplaza esa imagen.
+//! Por muy rápido que vaya el chat, se prepara como mucho una imagen por `STEP`: los que llegan
+//! mientras tanto entran juntos.
+
+use super::card::{Card, CardImage, Fill, rasterize};
+use super::chat::{LEAD, chat_lines, decode_image, rich_text};
+use super::compose::{Content, FULL_REGION, Layer, Shape};
+use crate::config::{
+    ChatBackground, ChatFeed, ChatHighlight, ChatMessage, CountdownFont, Platform, Source,
+};
+use crate::engine::sys::PixelBuffer;
+use crate::i18n::{is_english, tr};
+use platform::text::{self, Family, TextStyle};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Lo que tardan en entrar los mensajes nuevos.
+pub const SLIDE: Duration = Duration::from_millis(250);
+
+/// Lo mínimo entre una tanda de mensajes y la siguiente.
+const STEP: Duration = Duration::from_millis(500);
+/// Lo que se añade si la tanda cambió la columna entera (menos, en proporción): con un chat muy
+/// rápido, da tiempo a leer y no se dibuja lo que nadie ve.
+const READ: Duration = Duration::from_millis(1000);
+
+/// Una fuente «Chat» en un lienzo.
+pub struct Feed {
+    style: ChatFeed,
+    /// Tamaño de la columna de mensajes.
+    size: (u32, u32),
+    /// Los mensajes han cambiado desde la última columna pedida.
+    stale: bool,
+    /// Lo han hecho el estilo o el tamaño, o se ha borrado un mensaje a la vista: no espera.
+    urgent: bool,
+    job: Option<Receiver<Column>>,
+    column: Option<Column>,
+    image: Option<PixelBuffer>,
+    since: Instant,
+    /// Falta componer la columna ya quieta.
+    moving: bool,
+}
+
+/// Mensajes preparados en segundo plano. De arriba abajo, la imagen lleva los que se van, los que
+/// se quedan y los que entran.
+struct Column {
+    style: ChatFeed,
+    size: (u32, u32),
+    buffer: Option<PixelBuffer>,
+    /// Alto de los que se van y de los que entran, con su separación.
+    leaving: f32,
+    entering: f32,
+    /// Claves de los mensajes que quedan a la vista.
+    keys: Vec<u64>,
+    /// Son los mensajes de ejemplo.
+    sample: bool,
+    /// Se preparó con la interfaz en inglés (los de ejemplo van en su idioma).
+    english: bool,
+    /// Ya rasterizados, para la siguiente columna.
+    rows: Vec<Row>,
+}
+
+impl Column {
+    /// ¿Se ha borrado alguno de los mensajes que enseña? Los que sólo han quedado atrás (más
+    /// antiguos que los de su plataforma) no cuentan.
+    fn lost(&self, messages: &[ChatMessage]) -> bool {
+        !self.sample
+            && self.rows.iter().map(|row| &row.message).filter(|shown| self.keys.contains(&shown.content.key)).any(|shown| {
+                let mut keys = messages.iter().filter(|m| m.platform == shown.platform).map(|m| m.content.key);
+                keys.next().is_none_or(|oldest| oldest < shown.content.key && keys.all(|key| key != shown.content.key))
+            })
+    }
+}
+
+struct Row {
+    message: ChatMessage,
+    image: Option<Arc<PixelBuffer>>,
+}
+
+/// Un único hilo prepara las columnas de todas las fuentes: el texto crea sus fábricas de
+/// DirectWrite una vez por hilo, y con un hilo por columna se recrearían cada vez.
+fn worker() -> &'static Sender<Box<dyn FnOnce() + Send>> {
+    static WORKER: OnceLock<Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = channel::<Box<dyn FnOnce() + Send>>();
+        let spawned = std::thread::Builder::new().name("midulive-chat-feed".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!("No se pudo crear el hilo del chat: {e}");
+        }
+        tx
+    })
+}
+
+impl Feed {
+    pub fn new(style: &ChatFeed) -> Self {
+        Self {
+            style: style.clone(),
+            size: (0, 0),
+            stale: false,
+            urgent: false,
+            job: None,
+            column: None,
+            image: None,
+            since: Instant::now(),
+            moving: false,
+        }
+    }
+
+    /// Recoge la columna que se estuviera preparando y pide otra si hace falta. Devuelve si hay
+    /// que volver a componer.
+    pub fn update(&mut self, messages: &Arc<Vec<ChatMessage>>, live: bool, changed: bool) -> bool {
+        self.stale |= changed;
+        let mut arrived = false;
+        match self.job.as_ref().map(Receiver::try_recv) {
+            Some(Ok(mut column)) => {
+                self.image = column.buffer.take();
+                self.column = Some(column);
+                self.job = None;
+                self.since = Instant::now();
+                self.moving = true;
+                arrived = true;
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.job = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+        let column = self.column.as_ref();
+        self.urgent |= self.stale && (changed || arrived) && column.is_some_and(|c| c.lost(messages));
+        // Al cambiar el idioma, los de ejemplo se rehacen aunque no llegue nada.
+        self.urgent |= self.job.is_none() && column.is_some_and(|c| c.sample && c.english != is_english());
+        let pause = column.map_or(Duration::ZERO, |c| STEP + READ.mul_f32((c.entering / c.size.1.max(1) as f32).min(1.0)));
+        let due = self.urgent || (self.stale && self.since.elapsed() >= pause);
+        if due && self.job.is_none() && !self.moving && self.size.0 > 0 && self.size.1 > 0 {
+            (self.stale, self.urgent) = (false, false);
+            self.prepare(messages.clone(), live);
+        }
+        self.moving
+    }
+
+    fn prepare(&mut self, messages: Arc<Vec<ChatMessage>>, live: bool) {
+        let (style, size) = (self.style.clone(), self.size);
+        let (mut shown, mut rows) = (None, Vec::new());
+        if let Some(column) = &mut self.column
+            && column.style == style
+            && column.size.0 == size.0
+        {
+            shown = Some((column.keys.clone(), column.sample));
+            rows = std::mem::take(&mut column.rows);
+        }
+        let (tx, rx) = sync_channel(1);
+        self.job = Some(rx);
+        let job = Box::new(move || {
+            let _ = tx.send(build(style, size, &messages, live, shown, rows));
+        });
+        if worker().send(job).is_err() {
+            self.job = None;
+        }
+    }
+
+    /// Cuánto han entrado los mensajes nuevos: de 0 a 1, frenando al final.
+    fn entrance(&self) -> f32 {
+        if self.column.as_ref().is_none_or(|c| c.entering <= 0.0) {
+            return 1.0;
+        }
+        let t = (self.since.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Sigue entrando o tiene algo pendiente: la vista previa tiene que seguir refrescándose.
+    pub fn busy(&self) -> bool {
+        self.moving || self.job.is_some() || self.stale || self.urgent
+    }
+
+    /// Añade sus capas. En directo (`live`) nunca pinta los mensajes de ejemplo.
+    pub fn draw(&mut self, source: &Source, style: &ChatFeed, live: bool, layers: &mut Vec<Layer>) {
+        // En píxeles enteros: el texto se ve tan nítido como se rasterizó.
+        let (mut x, mut y) = (source.x.round(), source.y.round());
+        let (mut w, mut h) = (source.w.round(), source.h.round());
+        if style.background == ChatBackground::Panel {
+            layers.push(Layer {
+                content: Content::Color(style.bg_rgb),
+                x,
+                y,
+                w,
+                h,
+                opacity: source.opacity * style.bg_opacity,
+                region: FULL_REGION,
+                shape: Some(Shape { w, h, radius: style.bg_radius, border: 0.0, border_rgb: 0 }),
+                shadow: None,
+            });
+            let pad = (style.size * 0.6).round();
+            (x, y, w, h) = (x + pad, y + pad, w - pad * 2.0, h - pad * 2.0);
+        }
+        let size = (w.clamp(0.0, 8000.0) as u32, h.clamp(0.0, 8000.0) as u32);
+        if self.size != size || self.style != *style {
+            self.size = size;
+            self.style = style.clone();
+            self.urgent = true;
+        }
+        let entered = self.entrance();
+        self.moving &= entered < 1.0;
+        let (Some(column), Some(image)) = (&self.column, &self.image) else { return };
+        if live && column.sample {
+            return;
+        }
+        let (iw, ih) = (image.width() as f32, image.height() as f32);
+        let bottom = y + h;
+        let top = bottom - ih + column.entering * (1.0 - entered);
+        let stay = ih - column.entering;
+        // Cada tramo de la imagen con su opacidad.
+        let parts = if entered < 1.0 {
+            [(0.0, column.leaving, 1.0 - entered), (column.leaving, stay, 1.0), (stay, ih, entered)]
+        } else {
+            [(column.leaving, ih, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+        };
+        for (from, to, opacity) in parts {
+            // Nada sale de su caja.
+            let (from, to) = (from.max(y - top), to.min(bottom - top));
+            if to <= from {
+                continue;
+            }
+            layers.push(Layer {
+                content: Content::Frame(image.clone()),
+                x,
+                y: top + from,
+                w: iw,
+                h: to - from,
+                opacity: source.opacity * opacity,
+                region: [0.0, from / ih, 1.0, to / ih],
+                shape: None,
+                shadow: None,
+            });
+        }
+    }
+}
+
+/// Junta los últimos mensajes que caben en `size`. `shown` son las claves de la columna anterior
+/// (y si eran de ejemplo); sin ella, aparecen sin animación.
+fn build(
+    style: ChatFeed,
+    size: (u32, u32),
+    messages: &[ChatMessage],
+    live: bool,
+    shown: Option<(Vec<u64>, bool)>,
+    mut cache: Vec<Row>,
+) -> Column {
+    let wanted = |message: &&ChatMessage| style.platforms.includes(message.platform);
+    let sample = !live && !messages.iter().any(|m| wanted(&m));
+    let english = is_english();
+    let samples;
+    let messages = if sample {
+        samples = sample_messages();
+        samples.as_slice()
+    } else {
+        messages
+    };
+    let shown = shown.filter(|(_, was_sample)| *was_sample == sample).map(|(keys, _)| keys);
+    let newest = shown.as_ref().map(|keys| keys.iter().copied().max().unwrap_or(0));
+    let (width, limit, gap) = (size.0 as usize, size.1 as usize, style.gap.round() as usize);
+
+    // Del más nuevo al más antiguo: los que caben y, si entra alguno, los que se van.
+    let (mut column, mut rows, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut height, mut entering, mut leaving) = (0, 0, 0);
+    let mut full = false;
+    let mut logos = Logos::default();
+    for message in messages.iter().rev().filter(wanted) {
+        let key = message.content.key;
+        let was_shown = shown.as_ref().is_some_and(|keys| keys.contains(&key));
+        if full && !was_shown {
+            continue;
+        }
+        let row = match cache.iter().position(|row| row.message == *message) {
+            Some(i) => cache.swap_remove(i),
+            None => {
+                let logo = if style.logos { logos.get(message.platform) } else { None };
+                let image = message_card(message, &style, width as f32, logo).and_then(|card| rasterize(&card));
+                Row { message: message.clone(), image: image.map(Arc::new) }
+            }
+        };
+        if let Some(image) = row.image.clone() {
+            let h = image.height().min(limit);
+            full |= !keys.is_empty() && height + h > limit;
+            if !full {
+                height += h + gap;
+                entering += if newest.is_some_and(|newest| key > newest) { h + gap } else { 0 };
+                keys.push(key);
+                column.push((image, h));
+            } else if was_shown && entering > 0 {
+                leaving += h + gap;
+                column.push((image, h));
+            }
+        }
+        rows.push(row);
+        if full && entering == 0 {
+            break;
+        }
+    }
+    let buffer = stack(&column, width, height + leaving, gap);
+    Column { style, size, buffer, leaving: leaving as f32, entering: entering as f32, keys, sample, english, rows }
+}
+
+/// Una imagen con las de `rows`, la primera abajo del todo.
+fn stack(rows: &[(Arc<PixelBuffer>, usize)], width: usize, height: usize, gap: usize) -> Option<PixelBuffer> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; width * height * 4];
+    let mut bottom = height;
+    for (image, h) in rows {
+        let top = bottom.checked_sub(*h)?;
+        let lock = image.lock_read()?;
+        let plane = lock.plane(0)?;
+        let len = image.width().min(width) * 4;
+        for y in 0..*h {
+            let row = plane.data.get(y * plane.stride..y * plane.stride + len)?;
+            data[(top + y) * width * 4..][..len].copy_from_slice(row);
+        }
+        bottom = top.saturating_sub(gap);
+    }
+    PixelBuffer::from_bgra(width, height, width * 4, data)
+}
+
+fn family(font: CountdownFont) -> Family {
+    match font {
+        CountdownFont::System => Family::Ui,
+        CountdownFont::Mono => Family::Mono,
+        CountdownFont::Rounded => Family::Rounded,
+        CountdownFont::Serif => Family::Serif,
+    }
+}
+
+/// Un mensaje: el logo de su plataforma, el nombre y el texto seguido, en líneas de como mucho
+/// `width` píxeles.
+fn message_card(message: &ChatMessage, style: &ChatFeed, width: f32, logo: Option<PixelBuffer>) -> Option<Card> {
+    let chat = &message.content;
+    let size = style.size;
+    // Un Super Chat lleva siempre su color.
+    let fill = match (chat.background, style.background) {
+        (Some(rgb), _) => Some((rgb, 1.0)),
+        (None, ChatBackground::Bubbles) => Some((style.bg_rgb, style.bg_opacity)),
+        (None, _) => None,
+    };
+    let (text_rgb, name_rgb) = match chat.background {
+        Some(_) => (chat.color, chat.color),
+        None => (style.rgb, style.name_rgb.unwrap_or(chat.color)),
+    };
+    let shadow = if style.shadow && chat.background.is_none() { size * 0.2 } else { 0.0 };
+    // Sin fondo, sólo el hueco para que la sombra no se corte.
+    let (pad_x, pad_y) = match fill {
+        Some(_) => ((size * 0.5).round(), (size * 0.32).round()),
+        None => (shadow.ceil(), (shadow * 0.75).ceil()),
+    };
+    let text_style = TextStyle { size, weight: 400, family: family(style.font), name: None, rgb: text_rgb };
+    let name_style = TextStyle { weight: 700, rgb: name_rgb, ..text_style.clone() };
+    let name = text::render(chat.name.trim(), &name_style, None);
+    let logo_size = (size * 0.9).round();
+    let name_x = if logo.is_some() { logo_size + (size * 0.3).round() } else { 0.0 };
+    let (name_w, name_h) = name.as_ref().map_or((0.0, 0.0), |name| (name.width() as f32, name.height() as f32));
+    let lead = name_x + name_w + (size * 0.12).round();
+
+    let (body, emotes) = rich_text(&chat.text, &chat.emotes);
+    let inner = (width - pad_x * 2.0).max(size);
+    let mut lines = chat_lines(&format!("{LEAD} {body}"), size, inner, lead, &text_style);
+    let first = lines.first_mut()?;
+    first.height = first.height.max(name_h).max(if logo.is_some() { logo_size } else { 0.0 });
+    let first = first.height;
+    let w = (lines.iter().map(|line| line.width).fold(0.0, f32::max) + pad_x * 2.0).min(width).ceil();
+    let h = (lines.iter().map(|line| line.height).sum::<f32>() + pad_y * 2.0).ceil();
+
+    let fills = fill.map(|(rgb, alpha)| Fill::whole((w, h), rgb, alpha, style.bg_radius));
+    let mut card = Card { size: (w, h), fills: fills.into_iter().collect(), shadow, ..Card::default() };
+    // Centrados en la primera línea.
+    let at = |x: f32, height: f32| (pad_x + x, pad_y + ((first - height) / 2.0).round());
+    if let Some(logo) = logo {
+        let (lx, ly) = at(0.0, logo_size);
+        card.images.push(CardImage::contained(logo, (lx, ly, logo_size, logo_size)));
+    }
+    if let Some(name) = name {
+        let (nx, ny) = at(name_x, name_h);
+        card.texts.push((name, nx, ny));
+    }
+    card.add_lines(lines, emotes, &text_style, pad_x, pad_y);
+    Some(card)
+}
+
+/// Los logos ya descodificados.
+#[derive(Default)]
+struct Logos(Vec<(Platform, Option<PixelBuffer>)>);
+
+impl Logos {
+    fn get(&mut self, platform: Platform) -> Option<PixelBuffer> {
+        if let Some((_, logo)) = self.0.iter().find(|(p, _)| *p == platform) {
+            return logo.clone();
+        }
+        let file: &[u8] = match platform {
+            Platform::Twitch => include_bytes!("../../../resources/platforms/twitch.png"),
+            Platform::YouTube => include_bytes!("../../../resources/platforms/youtube.png"),
+            _ => return None,
+        };
+        let logo = decode_image(file);
+        self.0.push((platform, logo.clone()));
+        logo
+    }
+}
+
+/// Lo que se ve al colocar la fuente y elegir su estilo si el chat está vacío, en el idioma de la
+/// interfaz. Nunca sale en el directo ni en la grabación.
+fn sample_messages() -> Vec<ChatMessage> {
+    [
+        (Platform::Twitch, "ana_dev", 0xFF8FB1, tr("¡Hola a todos! 👋", "Hi everyone! 👋")),
+        (Platform::YouTube, "@carlos", 0x7FB2FF, tr("¿Qué toca hoy?", "What's on today?")),
+        (Platform::Twitch, "lucia", 0x6FE3C1, tr("Qué ganas de empezar 🔥", "Can't wait to get started 🔥")),
+        (
+            Platform::YouTube,
+            "@pablo",
+            0xFFC46B,
+            tr("Se ve y se oye perfecto, gracias por el directo", "Looks and sounds perfect, thanks for the stream"),
+        ),
+        (Platform::Twitch, "marta", 0xC4A1FF, tr("Saludos desde Barcelona", "Greetings from Barcelona")),
+        (
+            Platform::YouTube,
+            tr("@ejemplo", "@example"),
+            0xFF9D7A,
+            tr(
+                "Así se verá tu chat. Estos mensajes no salen en el directo.",
+                "This is how your chat will look. These messages never go out on stream.",
+            ),
+        ),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|((platform, name, color, text), key)| ChatMessage {
+        platform,
+        content: ChatHighlight { key, name: name.into(), color, text: text.into(), ..Default::default() },
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(key: u64, platform: Platform, text: &str) -> ChatMessage {
+        let content = ChatHighlight { key, name: "ana".into(), color: 0xFF8FB1, text: text.into(), ..Default::default() };
+        ChatMessage { platform, content }
+    }
+
+    fn twitch(keys: std::ops::Range<u64>) -> Vec<ChatMessage> {
+        keys.map(|key| message(key, Platform::Twitch, "hola")).collect()
+    }
+
+    /// Una columna a partir de la anterior, en el mismo hilo.
+    fn next(previous: Option<Column>, style: &ChatFeed, messages: &[ChatMessage], live: bool) -> Column {
+        let (shown, rows) = previous.map_or((None, Vec::new()), |c| (Some((c.keys, c.sample)), c.rows));
+        build(style.clone(), (400, 300), messages, live, shown, rows)
+    }
+
+    #[test]
+    fn column_shows_the_latest_messages_of_the_chosen_platforms() {
+        let mut messages = twitch(1..40);
+        messages.push(message(40, Platform::YouTube, "hola"));
+        let mut style = ChatFeed::default();
+        let both = next(None, &style, &messages, true);
+        assert_eq!(both.keys.first(), Some(&40), "el último, abajo");
+        assert!(both.keys.len() > 2 && both.keys.len() < 20, "sólo los que caben: {:?}", both.keys);
+        assert!(both.entering == 0.0 && both.leaving == 0.0, "al aparecer no se anima");
+        let buffer = both.buffer.as_ref().unwrap();
+        assert!(buffer.width() == 400 && buffer.height() <= 300 + style.gap as usize);
+        style.platforms = crate::config::ChatPlatforms::YouTube;
+        assert_eq!(next(None, &style, &messages, true).keys, [40]);
+        style.platforms = crate::config::ChatPlatforms::Twitch;
+        assert_eq!(next(None, &style, &messages, true).keys.first(), Some(&39));
+    }
+
+    #[test]
+    fn new_messages_enter_and_old_ones_leave() {
+        let style = ChatFeed::default();
+        let first = next(None, &style, &twitch(1..40), true);
+        let visible = first.keys.len();
+        let row = first.buffer.as_ref().unwrap().height() as f32 / visible as f32;
+        let second = next(Some(first), &style, &twitch(1..42), true);
+        assert_eq!((second.entering, second.leaving), (row * 2.0, row * 2.0));
+        assert_eq!(second.keys, (42 - visible as u64..42).rev().collect::<Vec<_>>());
+        // Cada mensaje se rasteriza una vez: la siguiente columna reutiliza los demás.
+        assert!(second.rows.len() >= visible);
+        // Al borrar uno (moderación) se recoloca sin animación.
+        let mut left = twitch(1..42);
+        left.remove(38);
+        let third = next(Some(second), &style, &left, true);
+        assert!(third.entering == 0.0 && third.leaving == 0.0 && !third.keys.contains(&39));
+    }
+
+    #[test]
+    fn deleted_messages_leave_at_once() {
+        let style = ChatFeed::default();
+        let messages = twitch(10..40);
+        let column = next(None, &style, &messages, true);
+        let shown = column.keys[1];
+        assert!(!column.lost(&messages) && !column.lost(&twitch(10..80)));
+        assert!(!column.lost(&twitch(60..90)), "los que han quedado atrás no corren prisa");
+        assert!(column.lost(&messages.iter().filter(|m| m.content.key != shown).cloned().collect::<Vec<_>>()));
+        assert!(column.lost(&[]), "chat vaciado");
+    }
+
+    #[test]
+    fn samples_never_go_live() {
+        let style = ChatFeed::default();
+        let idle = next(None, &style, &[], false);
+        assert!(idle.sample && !idle.keys.is_empty());
+        let live = next(Some(idle), &style, &[], true);
+        assert!(!live.sample && live.keys.is_empty() && live.buffer.is_none());
+        // Tampoco la columna de ejemplo que ya estuviera preparada.
+        let mut feed = Feed::new(&style);
+        let source = Source::new("Chat", crate::config::SourceKind::ChatFeed(style.clone()), (1920, 1080));
+        let empty = Arc::new(Vec::new());
+        let mut layers = Vec::new();
+        feed.draw(&source, &style, false, &mut layers);
+        settle(&mut feed, &empty, false);
+        feed.draw(&source, &style, false, &mut layers);
+        assert_eq!(layers.len(), 1, "quieta es una sola capa");
+        layers.clear();
+        feed.draw(&source, &style, true, &mut layers);
+        assert!(layers.is_empty());
+    }
+
+    /// Espera a que llegue la columna que se prepara en segundo plano.
+    fn settle(feed: &mut Feed, messages: &Arc<Vec<ChatMessage>>, live: bool) {
+        let start = Instant::now();
+        while !feed.update(messages, live, false) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no llega la columna");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn idle_feed_does_not_ask_for_frames() {
+        let style = ChatFeed::default();
+        let source = Source::new("Chat", crate::config::SourceKind::ChatFeed(style.clone()), (1920, 1080));
+        let (messages, more) = (Arc::new(twitch(1..5)), Arc::new(twitch(1..6)));
+        let mut feed = Feed::new(&style);
+        let mut layers = Vec::new();
+        feed.draw(&source, &style, true, &mut layers);
+        settle(&mut feed, &messages, true);
+        feed.draw(&source, &style, true, &mut layers);
+        assert!(!feed.update(&messages, true, false) && feed.job.is_none(), "en reposo no prepara ni compone nada");
+        // Un mensaje nuevo se anima y vuelve al reposo.
+        feed.update(&more, true, true);
+        settle(&mut feed, &more, true);
+        layers.clear();
+        feed.draw(&source, &style, true, &mut layers);
+        assert!(layers.len() == 2 && feed.moving, "los que se quedan y el que entra");
+        let (x, y, w, h) = (source.x, source.y, source.w, source.h);
+        for layer in &layers {
+            assert!(layer.x >= x && layer.y >= y && layer.x + layer.w <= x + w && layer.y + layer.h <= y + h + 0.01);
+        }
+        feed.since -= SLIDE;
+        feed.draw(&source, &style, true, &mut layers);
+        assert!(!feed.update(&more, true, false));
+    }
+
+    #[test]
+    fn a_message_card_has_the_logo_name_and_text_inside_its_bubble() {
+        let style = ChatFeed::default();
+        let logo = Logos::default().get(Platform::Twitch).expect("logo incluido en el binario");
+        let card = message_card(&message(1, Platform::Twitch, "hola"), &style, 400.0, Some(logo)).unwrap();
+        assert_eq!(card.images.len(), 1);
+        assert_eq!(card.texts.len(), 2, "nombre y texto");
+        assert!(card.pixel_size().0 <= 400.0);
+        assert_eq!(card.fills.len(), 1, "globo");
+        let transparent = ChatFeed { background: ChatBackground::None, ..style };
+        assert!(message_card(&message(1, Platform::Twitch, "hola"), &transparent, 400.0, None).unwrap().fills.is_empty());
+    }
+
+    #[test]
+    fn a_super_chat_always_has_its_own_background() {
+        let mut chat = message(1, Platform::YouTube, "gracias");
+        chat.content.background = Some(0x00FF00);
+        let style = ChatFeed { background: ChatBackground::None, ..ChatFeed::default() };
+        let card = message_card(&chat, &style, 400.0, None).unwrap();
+        assert!(card.fills.first().is_some_and(|f| f.rgb == 0x00FF00 && f.alpha == 1.0));
+    }
+}
