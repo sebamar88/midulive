@@ -2,7 +2,7 @@
 //! bajan a memoria si alguien los lee con `lock_read`.
 
 use super::gpu::GpuImage;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Código del formato BGRA de 8 bits (`'BGRA'`), el mismo valor que usa CoreVideo.
 pub const PIXEL_FORMAT_BGRA: u32 = 0x4247_5241;
@@ -17,7 +17,8 @@ pub struct PixelBuffer {
 
 #[derive(Clone, Debug)]
 enum Storage {
-    Cpu { stride: usize, data: Arc<[u8]> },
+    /// `uploaded`: la textura en que se subió la primera vez que un shader la pidió.
+    Cpu { stride: usize, data: Arc<[u8]>, uploaded: Arc<OnceLock<Option<Arc<GpuImage>>>> },
     Gpu(Arc<GpuImage>),
 }
 
@@ -26,7 +27,7 @@ impl PixelBuffer {
     pub fn from_bgra(width: usize, height: usize, stride: usize, data: Vec<u8>) -> Option<Self> {
         let row_ok = stride >= width.checked_mul(4)?;
         let size_ok = stride.checked_mul(height).is_some_and(|needed| data.len() >= needed);
-        (row_ok && size_ok).then(|| Self { width, height, storage: Storage::Cpu { stride, data: data.into() } })
+        (row_ok && size_ok).then(|| Self { width, height, storage: Storage::Cpu { stride, data: data.into(), uploaded: Arc::default() } })
     }
 
     /// Un fotograma que vive en la GPU.
@@ -45,8 +46,18 @@ impl PixelBuffer {
     /// Los píxeles y el paso entre filas; un fotograma de la GPU se baja la primera vez.
     fn bytes(&self) -> Option<(&[u8], usize)> {
         match &self.storage {
-            Storage::Cpu { stride, data } => Some((data, *stride)),
+            Storage::Cpu { stride, data, .. } => Some((data, *stride)),
             Storage::Gpu(image) => image.cpu_bytes().map(|bytes| (bytes, self.width * 4)),
+        }
+    }
+
+    /// La imagen como textura de la GPU: la propia, o la de memoria subida la primera vez.
+    pub fn gpu_texture(&self, gpu: &super::gpu::Gpu) -> Option<Arc<GpuImage>> {
+        match &self.storage {
+            Storage::Gpu(image) => Some(image.clone()),
+            Storage::Cpu { stride, data, uploaded } => uploaded
+                .get_or_init(|| GpuImage::upload(gpu, self.width, self.height, *stride, data).map(Arc::new))
+                .clone(),
         }
     }
 

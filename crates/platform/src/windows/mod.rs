@@ -14,6 +14,7 @@ pub mod gpu;
 pub mod input;
 pub mod iokit;
 pub mod process;
+pub mod render;
 pub mod system;
 pub mod text;
 pub mod video_file;

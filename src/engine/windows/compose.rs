@@ -1,84 +1,10 @@
 //! Compositor de Windows. Resuelve la escena en capas (igual que `compositor::compose_at` en
-//! macOS) y las pinta en CPU sobre un lienzo BGRA. Toda la captura, el audio y el codificador de
-//! Windows ya trabajan con memoria del sistema, así que componer ahí evita subir y bajar texturas;
-//! si hiciera falta más velocidad, el sitio para pasarlo a D3D11 es `render`.
+//! macOS) y las pinta en la GPU (`platform::render`) o, de reserva, en CPU.
 
 use crate::config::{Mask, Scene, Source, SourceKind, contain};
 use crate::engine::sys::PixelBuffer;
 
-/// Forma a la que se recorta una capa (px de lienzo).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Shape {
-    pub w: f32,
-    pub h: f32,
-    pub radius: f32,
-    pub border: f32,
-    pub border_rgb: u32,
-}
-
-#[derive(Clone)]
-pub enum Content {
-    Frame(PixelBuffer),
-    Color(u32),
-}
-
-/// Una capa ya resuelta: contenido + rectángulo de destino en coordenadas de lienzo.
-#[derive(Clone)]
-pub struct Layer {
-    pub content: Content,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub opacity: f32,
-    /// Parte del contenido que se dibuja (u0, v0, u1, v1).
-    pub region: [f32; 4],
-    pub shape: Option<Shape>,
-    /// Capa de sombra: desenfoque (px de lienzo) y opacidad. Usa `shape` como forma.
-    pub shadow: Option<(f32, f32)>,
-}
-
-pub const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-
-impl Layer {
-    /// La misma capa con toda su geometría multiplicada por `k` (para pintar a otra resolución).
-    pub fn scaled(&self, k: f32) -> Self {
-        let mut layer = self.clone();
-        layer.x *= k;
-        layer.y *= k;
-        layer.w *= k;
-        layer.h *= k;
-        if let Some(shape) = &mut layer.shape {
-            shape.w *= k;
-            shape.h *= k;
-            shape.radius = if shape.radius > 1.0e5 { shape.radius } else { shape.radius * k };
-            shape.border *= k;
-        }
-        if let Some((blur, _)) = &mut layer.shadow {
-            *blur *= k;
-        }
-        layer
-    }
-
-    /// Un fotograma entero (`size` es el del lienzo en que se pinta).
-    pub fn frame(frame: PixelBuffer, size: (f32, f32)) -> Self {
-        Self { content: Content::Frame(frame), x: 0.0, y: 0.0, w: size.0, h: size.1, opacity: 1.0, region: FULL_REGION, shape: None, shadow: None }
-    }
-
-    pub fn color(rgb: u32, rect: (f32, f32, f32, f32), opacity: f32) -> Self {
-        Self {
-            content: Content::Color(rgb),
-            x: rect.0,
-            y: rect.1,
-            w: rect.2,
-            h: rect.3,
-            opacity,
-            region: FULL_REGION,
-            shape: None,
-            shadow: None,
-        }
-    }
-}
+pub use platform::render::{Content, FULL_REGION, Layer, Shape};
 
 /// Resuelve `scene` en capas. `frame_for` da la imagen de cada fuente (captura, imagen, texto…).
 /// Devuelve también el tamaño sin recortar de cada fuente con imagen, para el recorte.
@@ -155,8 +81,14 @@ pub fn layers_for(
 
 // ---------- Pintado ----------
 
-/// Lienzo BGRA opaco de `width`×`height` con `layers` encima de `background` (0xRRGGBB).
+/// Lienzo BGRA opaco de `width`×`height` con `layers` encima de `background` (0xRRGGBB). Se pinta en
+/// la GPU; sin GPU, o si algo falla, en CPU.
 pub fn render(layers: &[Layer], width: usize, height: usize, background: u32) -> Option<PixelBuffer> {
+    platform::render::render(layers, width, height, background).or_else(|| render_cpu(layers, width, height, background))
+}
+
+/// El compositor de CPU: la referencia con la que se comprueba el de GPU, y el recurso sin GPU.
+pub fn render_cpu(layers: &[Layer], width: usize, height: usize, background: u32) -> Option<PixelBuffer> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -417,6 +349,41 @@ mod tests {
         let layer = frame_layer(solid(2, 2, [255, 255, 255, 128]), (0.0, 0.0, 2.0, 2.0));
         let out = render(&[layer], 2, 2, 0).unwrap();
         assert!((126..=130).contains(&px(&out, 0, 0)[0]));
+    }
+
+    /// Compara el compositor de GPU con el de CPU en una escena con de todo.
+    #[test]
+    fn the_gpu_compositor_matches_the_cpu_one() {
+        if platform::gpu::get().is_none_or(|gpu| gpu.software) {
+            return;
+        }
+        let (w, h) = (320usize, 180usize);
+        let gradient = |fw: usize, fh: usize| {
+            let mut data = Vec::with_capacity(fw * fh * 4);
+            for y in 0..fh {
+                for x in 0..fw {
+                    data.extend_from_slice(&[(x * 255 / fw) as u8, (y * 255 / fh) as u8, ((x + y) * 255 / (fw + fh)) as u8, 255]);
+                }
+            }
+            PixelBuffer::from_bgra(fw, fh, fw * 4, data).unwrap()
+        };
+        let shape = Shape { w: 100.0, h: 70.0, radius: 14.0, border: 4.0, border_rgb: 0x33CC99 };
+        let layers = vec![
+            // Una captura grande reducida al lienzo.
+            frame_layer(gradient(640, 360), (0.0, 0.0, 320.0, 180.0)),
+            Layer::color(0x2244AA, (20.5, 10.25, 60.0, 40.0), 0.6),
+            Layer { shadow: Some((12.0, 0.5)), shape: Some(shape), x: 150.0, y: 20.0, w: 100.0, h: 70.0, ..Layer::color(0, (0.0, 0.0, 1.0, 1.0), 1.0) },
+            Layer { shape: Some(shape), region: [0.25, 0.25, 0.75, 0.75], opacity: 0.9, ..frame_layer(gradient(64, 48), (162.0, 32.0, 100.0, 70.0)) },
+            Layer { shape: Some(Shape { w: 60.0, h: 60.0, radius: 1.0e6, border: 0.0, border_rgb: 0 }), ..frame_layer(gradient(30, 30), (30.0, 100.0, 60.0, 60.0)) },
+        ];
+        let (gpu, cpu) = (platform::render::render(&layers, w, h, 0x101010).expect("GPU"), render_cpu(&layers, w, h, 0x101010).unwrap());
+        let (g, c) = (gpu.to_tight_bgra(), cpu.to_tight_bgra());
+        let diffs: Vec<u32> = g.iter().zip(&c).map(|(a, b)| u32::from(a.abs_diff(*b))).collect();
+        let mean = diffs.iter().sum::<u32>() as f64 / diffs.len() as f64;
+        let big = diffs.iter().filter(|d| **d > 12).count();
+        println!("diferencia media {mean:.3}, canales con más de 12 de diferencia: {big} de {}", diffs.len());
+        assert!(mean < 0.8, "media {mean}");
+        assert!(big * 100 < diffs.len(), "{big} canales muy distintos");
     }
 
     #[test]
