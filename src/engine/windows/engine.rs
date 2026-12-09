@@ -149,8 +149,15 @@ fn visible_displays(scene: &Scene) -> impl Iterator<Item = (&Source, CaptureKey)
     scene
         .sources
         .iter()
-        .filter(|s| s.visible && matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. }))
+        .filter(|s| s.visible && matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. } | SourceKind::Camera { .. }))
         .filter_map(|s| CaptureKey::for_source(&s.kind).map(|key| (s, key)))
+}
+
+/// Una captura abierta; se cierra al soltarla.
+#[allow(dead_code)]
+enum Session {
+    Screen(CaptureSession),
+    Camera(platform::camera::CameraSession),
 }
 
 /// Hilo de capturas: dueño de las sesiones; publica los fotogramas en `slots`.
@@ -159,7 +166,7 @@ fn capture_worker(
     slots: Arc<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>,
     preview: async_channel::Sender<()>,
 ) {
-    let mut sessions: HashMap<CaptureKey, CaptureSession> = HashMap::new();
+    let mut sessions: HashMap<CaptureKey, Session> = HashMap::new();
     let (mut wanted, mut fps) = (Vec::<CaptureKey>::new(), 30u32);
     let mut running_fps = fps;
     while let Ok(command) = commands.recv() {
@@ -196,14 +203,18 @@ fn capture_worker(
                 let _ = signal.try_send(());
             };
             let (what, started) = match key {
+                CaptureKey::Camera(id) => (
+                    format!("cámara {id}"),
+                    platform::camera::CameraSession::start(id, move |frame| on_frame(frame)).map(Session::Camera),
+                ),
                 CaptureKey::Display { display, cursor } => {
                     let Some(id) = display.resolve(platform::cg::active_displays(), platform::cg::display_uuid) else {
                         log::warn!("Captura de pantalla: la pantalla {display:?} no está conectada");
                         continue;
                     };
-                    (format!("pantalla {id}"), CaptureSession::start_display(id, *cursor, fps, on_frame))
+                    (format!("pantalla {id}"), CaptureSession::start_display(id, *cursor, fps, on_frame).map(Session::Screen))
                 }
-                CaptureKey::Window(id) => (format!("ventana {id}"), CaptureSession::start_window(*id, true, fps, on_frame)),
+                CaptureKey::Window(id) => (format!("ventana {id}"), CaptureSession::start_window(*id, true, fps, on_frame).map(Session::Screen)),
                 _ => continue,
             };
             match started {
@@ -953,6 +964,22 @@ mod tests {
         engine.set_twitch_alert(Some(crate::config::TwitchAlert { key: 2, test: true, ..alert }));
         std::thread::sleep(std::time::Duration::from_millis(1000));
         assert!(lit_pixels(&engine.preview_frame(Canvas::Main).unwrap()) > 2000, "la prueba ignora los filtros");
+    }
+
+    #[test]
+    #[ignore = "necesita una cámara: cargo test camera_source -- --ignored"]
+    fn camera_source_shows_up_in_the_preview() {
+        let Some(camera) = crate::engine::devices::list_cameras().into_iter().next() else { return };
+        let mut config = Config::default();
+        config.video.width = 640;
+        config.video.height = 360;
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: camera.id }, (640, 360));
+        (source.x, source.y, source.w, source.h) = (0.0, 0.0, 640.0, 360.0);
+        config.active_scene_mut().sources = vec![source];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 640, 360);
+        let frame = wait_for_pixels(&engine, true);
+        assert!(lit_pixels(&frame) > 500, "la cámara entrega imagen");
     }
 
     #[test]

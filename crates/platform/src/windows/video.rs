@@ -77,7 +77,7 @@ pub struct H264Encoder {
 // `&mut self`, nunca desde dos hilos a la vez.
 unsafe impl Send for H264Encoder {}
 
-fn start_media_foundation() {
+pub(super) fn start_media_foundation() {
     static START: Once = Once::new();
     START.call_once(|| {
         // SAFETY: inicializa COM y Media Foundation una vez; si COM ya estaba iniciado de otro modo se ignora.

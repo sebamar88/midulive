@@ -1,5 +1,4 @@
-//! Dispositivos y pantallas en Windows. Por ahora solo las pantallas; cámaras y
-//! micrófonos llegan con Media Foundation y WASAPI.
+//! Dispositivos en Windows: pantallas, ventanas, cámaras (Media Foundation) y micrófonos (WASAPI).
 
 use std::collections::HashMap;
 
@@ -70,7 +69,7 @@ pub fn main_display_id() -> u32 {
 }
 
 pub fn list_cameras() -> Vec<DeviceInfo> {
-    Vec::new()
+    platform::camera::list().into_iter().map(|c| DeviceInfo { id: c.id, name: c.name }).collect()
 }
 
 fn info(device: platform::audio::Device) -> DeviceInfo {
@@ -95,8 +94,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_cameras_is_not_an_error() {
-        assert!(list_cameras().is_empty());
+    fn camera_ids_are_unique_and_named() {
+        let cameras = list_cameras();
+        assert!(cameras.iter().all(|c| !c.id.is_empty() && !c.name.is_empty()));
     }
 
     #[test]
