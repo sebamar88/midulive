@@ -13,5 +13,6 @@ pub mod input;
 pub mod iokit;
 pub mod process;
 pub mod system;
+pub mod video;
 
 pub use system::{Thermal, os_description, power_state, preferred_languages};
