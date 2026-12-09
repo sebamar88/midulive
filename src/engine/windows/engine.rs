@@ -149,7 +149,7 @@ fn visible_displays(scene: &Scene) -> impl Iterator<Item = (&Source, CaptureKey)
     scene
         .sources
         .iter()
-        .filter(|s| s.visible && matches!(s.kind, SourceKind::Display { .. }))
+        .filter(|s| s.visible && matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. }))
         .filter_map(|s| CaptureKey::for_source(&s.kind).map(|key| (s, key)))
 }
 
@@ -189,22 +189,29 @@ fn capture_worker(
             if sessions.contains_key(key) {
                 continue;
             }
-            let CaptureKey::Display { display, cursor } = key else { continue };
-            let Some(id) = display.resolve(platform::cg::active_displays(), platform::cg::display_uuid) else {
-                log::warn!("Captura de pantalla: la pantalla {display:?} no está conectada");
-                continue;
-            };
             let slot = Arc::new(FrameSlot::default());
             let (frames, signal) = (slot.clone(), preview.clone());
-            match CaptureSession::start_display(id, *cursor, fps, move |frame| {
+            let on_frame = move |frame| {
                 frames.publish(frame);
                 let _ = signal.try_send(());
-            }) {
+            };
+            let (what, started) = match key {
+                CaptureKey::Display { display, cursor } => {
+                    let Some(id) = display.resolve(platform::cg::active_displays(), platform::cg::display_uuid) else {
+                        log::warn!("Captura de pantalla: la pantalla {display:?} no está conectada");
+                        continue;
+                    };
+                    (format!("pantalla {id}"), CaptureSession::start_display(id, *cursor, fps, on_frame))
+                }
+                CaptureKey::Window(id) => (format!("ventana {id}"), CaptureSession::start_window(*id, true, fps, on_frame)),
+                _ => continue,
+            };
+            match started {
                 Ok(session) => {
                     slots.lock().insert(key.clone(), slot);
                     sessions.insert(key.clone(), session);
                 }
-                Err(e) => log::warn!("Captura de pantalla {id}: {e}"),
+                Err(e) => log::warn!("Captura de {what}: {e}"),
             }
         }
     }

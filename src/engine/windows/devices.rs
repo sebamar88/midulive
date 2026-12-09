@@ -41,7 +41,7 @@ pub fn request_screen_permission() -> bool {
     true
 }
 
-/// Pantallas capturables. Las ventanas todavía no se listan.
+/// Pantallas y ventanas capturables.
 pub fn list_shareable() -> ShareableContent {
     let (primary_w, primary_h) = platform::cg::main_display_size();
     let displays = platform::cg::active_displays()
@@ -52,7 +52,13 @@ pub fn list_shareable() -> ShareableContent {
             DisplayInfo { id, uuid: platform::cg::display_uuid(id), width, height }
         })
         .collect();
-    ShareableContent { displays, windows: Vec::new() }
+    let own = std::process::id();
+    let windows = platform::cg::windows()
+        .into_iter()
+        .filter(|w| w.pid != own)
+        .map(|w| WindowInfo { id: w.id, title: w.title, app: w.app, width: w.width, height: w.height })
+        .collect();
+    ShareableContent { displays, windows }
 }
 
 pub fn display_names() -> HashMap<u32, String> {
