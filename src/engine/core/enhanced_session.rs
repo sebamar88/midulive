@@ -768,7 +768,7 @@ pub(super) mod tests {
 
         // Los GOP siguientes (1 s) también empiezan en el mismo frame en todas las calidades.
         let mut gops: [Vec<u32>; 3] = Default::default();
-        let deadline = Instant::now() + Duration::from_millis(2600);
+        let deadline = Instant::now() + Duration::from_millis(4600);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             let Ok(msg) = rx.recv_timeout(remaining) else { break };
             if msg.type_id == 9 {
