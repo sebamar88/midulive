@@ -51,7 +51,7 @@ impl Recorder {
         dir: &str,
         info: StreamInfo,
         headers: Headers,
-        request_keyframe: super::video_encoder::KeyframeRequester,
+        request_keyframe: super::keyframe::KeyframeRequester,
         workers: &OutputWorkers,
     ) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
@@ -97,7 +97,7 @@ impl Recorder {
                             };
                             if ask {
                                 // Con el codificador del directo, uno forzado lo pagarían los espectadores.
-                                request_keyframe(Some(0), super::video_encoder::KeyframeNeed::Recovery);
+                                request_keyframe(Some(0), super::keyframe::KeyframeNeed::Recovery);
                             }
                         }
                         if now >= next_space_check {
@@ -179,8 +179,13 @@ const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
-    let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
-    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    #[cfg(unix)]
+    let free = match rustix::fs::statvfs(dir) {
+        Ok(stats) => stats.f_bavail.saturating_mul(stats.f_frsize),
+        Err(_) => return Ok(()),
+    };
+    #[cfg(windows)]
+    let Some(free) = platform::system::free_disk_bytes(dir) else { return Ok(()) };
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
         return Err(std::io::Error::other(trf!(
@@ -1117,6 +1122,7 @@ mod tests {
     /// SPS) en el mismo MP4. `MIDULIVE_MP4_OUT` guarda el archivo para
     /// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
     #[test]
+    #[cfg(target_os = "macos")]
     #[ignore = "VideoToolbox; deja el MP4 en MIDULIVE_MP4_OUT"]
     fn codec_change_mid_recording_with_real_encoders() {
         use crate::config::{EncoderKind, H264Profile, RateControl};

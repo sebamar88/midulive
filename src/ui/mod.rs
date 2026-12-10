@@ -8,6 +8,8 @@ mod history;
 mod main_view;
 mod measured;
 mod meters;
+#[cfg(not(target_os = "macos"))]
+mod preview;
 mod settings;
 mod chat;
 mod live_panel;

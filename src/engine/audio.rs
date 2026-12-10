@@ -834,6 +834,12 @@ impl Mixer {
         }
     }
 
+    /// Frecuencias a las que se codifica ahora mismo.
+    #[cfg(test)]
+    pub fn encoding_rates(&self) -> Vec<u32> {
+        self.encodings.lock().iter().map(|e| e.rate).collect()
+    }
+
     pub fn stop_encoding(&self) {
         self.encodings.lock().clear();
     }
@@ -872,10 +878,16 @@ mod tests {
     fn aac_encodes_blocks_at_requested_bitrate() {
         let (produced, avg_low) = encode_noise(96);
         assert!(produced >= 58, "sólo {produced} paquetes AAC");
-        let (_, avg_high) = encode_noise(256);
-        // 96 kbps ≈ 256 bytes/paquete; 256 kbps ≈ 683 bytes/paquete.
+        // El MFT de AAC de Windows llega a 192 kbps en estéreo; AudioToolbox a 256.
+        let high = if cfg!(target_os = "macos") { 256 } else { 192 };
+        let (_, avg_high) = encode_noise(high);
+        // 96 kbps ≈ 256 bytes/paquete; 256 kbps ≈ 683 bytes/paquete (2,667 bytes por kbps).
+        let expected = high as f64 * 2.667;
         assert!((180..330).contains(&avg_low), "96 kbps → {avg_low} bytes");
-        assert!((520..800).contains(&avg_high), "256 kbps → {avg_high} bytes");
+        assert!(
+            (expected * 0.76..expected * 1.17).contains(&(avg_high as f64)),
+            "{high} kbps → {avg_high} bytes"
+        );
     }
 
     #[test]

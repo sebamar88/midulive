@@ -669,6 +669,10 @@ pub struct CountdownStyle {
     pub size: f32,
     pub rgb: u32,
     pub font: CountdownFont,
+    /// Una fuente instalada por su nombre (sólo la ofrece Windows, que lista las del sistema); manda
+    /// sobre `font`. macOS la ignora.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_name: Option<String>,
     pub weight: CountdownWeight,
     pub format: CountdownFormat,
     /// Texto delante del tiempo, p. ej. «Empezamos en ».
@@ -689,6 +693,7 @@ impl Default for CountdownStyle {
             size: 120.0,
             rgb: 0xFFFFFF,
             font: CountdownFont::default(),
+            font_name: None,
             weight: CountdownWeight::default(),
             format: CountdownFormat::default(),
             prefix: String::new(),
@@ -890,13 +895,17 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
-        if url.starts_with('/') || url.starts_with('~') {
+        let drive_path = matches!(url.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+        if url.starts_with('/') || url.starts_with('~') || drive_path {
             let path = if let Some(rest) = url.strip_prefix("~/") {
                 dirs::home_dir()?.join(rest).to_string_lossy().to_string()
             } else {
                 url.to_string()
             };
-            return Some(format!("file://{path}"));
+            // En Windows la ruta empieza por la unidad y usa `\`: `file:///C:/…`.
+            let path = if drive_path || cfg!(windows) { path.replace('\\', "/") } else { path };
+            let slash = if path.starts_with('/') { "" } else { "/" };
+            return Some(format!("file://{slash}{path}"));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
@@ -1952,6 +1961,7 @@ impl Config {
     /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
     pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
         use std::io::Write;
+        #[cfg(unix)]
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Un guardado de fondo y el de salir pueden coincidir: con el mismo
         // temporal, uno truncaría el que el otro está a punto de renombrar, o un
@@ -1968,12 +1978,14 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // La config guarda claves de emisión: en Unix solo la lee el usuario. En Windows
+        // el perfil del usuario ya es privado por defecto (ACL heredadas de `%APPDATA%`).
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         file.write_all(&data)?;
         file.sync_all()?;
@@ -2412,6 +2424,9 @@ mod canvas_tests {
         assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+        assert_eq!(url(r"C:\Users\yo\overlay.html"), Some("file:///C:/Users/yo/overlay.html".into()));
+        assert_eq!(url("D:/overlay.html"), Some("file:///D:/overlay.html".into()));
+        assert_eq!(url("localhost:3000"), Some("https://localhost:3000".into()));
     }
 
     #[test]
@@ -2420,6 +2435,21 @@ mod canvas_tests {
         assert_eq!(t.duration(), std::time::Duration::from_millis(300));
         t.kind = TransitionKind::Cut;
         assert!(t.duration().is_zero());
+    }
+}
+
+#[cfg(test)]
+mod font_name_tests {
+    use super::*;
+
+    #[test]
+    fn countdown_font_name_is_optional_in_old_configs_and_omitted_when_unset() {
+        let style: CountdownStyle = serde_json::from_str(r#"{"size": 90.0, "font": "Serif"}"#).unwrap();
+        assert_eq!((style.font, style.font_name.clone()), (CountdownFont::Serif, None));
+        assert!(!serde_json::to_string(&style).unwrap().contains("font_name"));
+        let named = CountdownStyle { font_name: Some("Consolas".into()), ..style };
+        let back: CountdownStyle = serde_json::from_str(&serde_json::to_string(&named).unwrap()).unwrap();
+        assert_eq!(back.font_name.as_deref(), Some("Consolas"));
     }
 }
 

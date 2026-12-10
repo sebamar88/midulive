@@ -127,6 +127,8 @@ fn camera_properties_can_replace_a_disconnected_capture_device(cx: &mut TestAppC
     });
 }
 
+// Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
+#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn transitions_follow_the_settings(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);

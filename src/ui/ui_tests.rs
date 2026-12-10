@@ -48,6 +48,8 @@ fn open_shell(cx: &mut TestAppContext, config: Config) -> (AnyWindowHandle, Enti
     (handle, shell)
 }
 
+// Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
+#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) {
     let mut config = test_config();
@@ -141,6 +143,8 @@ fn dock_repaints_only_what_changes(cx: &mut TestAppContext) {
 /// y el estado de los destinos (barras superior y de estado, columnas de
 /// destinos y controles), no escenas, fuentes, mezclador ni lo que sólo sigue a
 /// la app (Ajustes, editor de fuente…).
+// Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
+#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn live_tick_only_rebuilds_the_live_stats(cx: &mut TestAppContext) {
     let mut config = test_config();
@@ -497,6 +501,8 @@ mod countdown {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
 
+    // Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn add_control_and_restyle_a_countdown(cx: &mut TestAppContext) {
         let (handle, main) = open(cx);
@@ -694,6 +700,8 @@ fn gpu_panel_explains_and_fixes(cx: &mut TestAppContext) {
 
 /// Los fps de la barra de estado son un botón con menú: cambian los del
 /// lienzo, salvo mientras se graba, y el modo ahorro del preview.
+// Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
+#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
 fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
@@ -749,6 +757,7 @@ fn status_bar_numbers_keep_their_width(cx: &mut TestAppContext) {
     main.update(&mut vcx, |m, _| m.engine.shutdown());
 }
 
+#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 #[cfg_attr(not(debug_assertions), ignore = "usa el selector del botón")]
 fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {

@@ -185,6 +185,7 @@ mod tests {
         assert_eq!(DisplayRef::of(3, Some("")).resolve([1, 3], uuid_of), Some(3));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn presentation_uses_the_frame_due_at_the_shared_tick() {
         use crate::engine::sys::{BufferPool, ColorMatrix};

@@ -15,35 +15,32 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub mod aac;
-pub mod av;
-pub mod capture;
-pub mod cf;
-pub mod cg;
-pub mod ci;
-pub mod cm;
-pub mod consts;
-pub mod cv;
-pub mod input;
-pub mod iokit;
-pub mod metal;
-pub mod process;
-pub mod text;
-pub mod vision;
-pub mod vt;
-pub mod web;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
 
-/// Ejecuta código de Rust llamado desde el sistema (callbacks, delegados,
-/// bloques) dentro de un `autoreleasepool`. Un pánico no puede atravesar marcos
-/// de C/Objective-C: si ocurre, el hook ya lo ha registrado en disco y se
-/// devuelve el valor de reserva sin tumbar la emisión.
-pub(crate) fn from_system_or<R>(default: R, f: impl FnOnce() -> R) -> R {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| objc2::rc::autoreleasepool(|_| f()))) {
-        Ok(value) => value,
-        Err(_) => default,
-    }
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+/// Ejecuta `f` dentro de un `autoreleasepool` en macOS; en el resto de sistemas
+/// simplemente la llama. Así el motor no nombra `objc2` para liberar memoria temporal.
+#[cfg(target_os = "macos")]
+pub fn pool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
 }
 
-pub(crate) fn from_system(f: impl FnOnce()) {
-    from_system_or((), f);
+#[cfg(not(target_os = "macos"))]
+pub fn pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pool_returns_closure_value() {
+        assert_eq!(super::pool(|| 7), 7);
+    }
 }

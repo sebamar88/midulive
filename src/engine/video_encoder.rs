@@ -34,18 +34,7 @@ pub struct VideoEncoderConfig {
 
 pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
-/// Para qué hace falta un keyframe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyframeNeed {
-    /// Un destino o una grabación empieza (o se resincroniza): en el siguiente frame.
-    Now,
-    /// Un destino descartó frames por congestión. Basta el siguiente GOP: un
-    /// keyframe forzado lo pagarían en calidad todos los destinos del codificador.
-    Recovery,
-}
-
-/// Pide un keyframe en la pista indicada (`None`: todas).
-pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
+pub use super::keyframe::{KeyframeNeed, KeyframeRequester};
 
 /// Momento del lienzo de un frame. Los GOP se cuentan en ticks del lienzo,
 /// así todas las calidades de un lienzo ponen el keyframe en el mismo frame
@@ -538,7 +527,7 @@ impl VideoEncoder {
         let kbps = self.bitrate_kbps();
         let rebuild = move || {
             platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
-            let opened = objc2::rc::autoreleasepool(|_| open_session(&cfg, input_size, kbps, &ctx));
+            let opened = ::platform::pool(|| open_session(&cfg, input_size, kbps, &ctx));
             match opened {
                 Ok(opened) => {
                     let old = install(&shared, &ctx, opened);
