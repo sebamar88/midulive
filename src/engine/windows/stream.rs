@@ -108,8 +108,12 @@ fn profile(p: H264Profile) -> Profile {
 }
 
 fn open_encoder(config: &EncoderConfig) -> Result<H264Encoder> {
-    H264Encoder::new(config)
-        .map_err(|e| anyhow!("{}: {e}", tr("No se pudo abrir el codificador de vídeo", "Could not open the video encoder")))
+    let encoder = H264Encoder::new(config)
+        .map_err(|e| anyhow!("{}: {e}", tr("No se pudo abrir el codificador de vídeo", "Could not open the video encoder")))?;
+    if !encoder.uses_gpu_input() {
+        log::warn!("El codificador de vídeo recibe los fotogramas por memoria: usa más CPU");
+    }
+    Ok(encoder)
 }
 
 /// Pone en marcha el hilo de vídeo de un codificador ya abierto.
@@ -222,8 +226,11 @@ impl Stream {
         let bitrate = Arc::new(AtomicU32::new(kbps));
         let main = spawn_lane(encoder, &encoder_config, sink, source, started, bitrate.clone())?;
         if !others.is_empty() {
-            *main.sink.broadcaster.write() =
-                Some(Broadcaster::start(workers.clone(), &others, options, headers, main.keyframe.clone()));
+            let mut guard = main.sink.broadcaster.write();
+            let broadcaster = guard.insert(Broadcaster::start(workers.clone(), &others, options, headers, main.keyframe.clone()));
+            // El audio ya codifica: la cabecera AAC pudo salir antes de que hubiera a quién mandarla.
+            let cached = main.sink.headers.lock().clone();
+            broadcaster.adopt_headers(&cached);
         }
         let stream = Self {
             main,
@@ -263,15 +270,21 @@ impl Stream {
             let lane = open_encoder(&config)
                 .and_then(|encoder| {
                     let sink = Arc::new(Sink::default());
-                    // Los destinos que lleguen más tarde necesitan los metadatos y el audio ya enviados.
-                    let mut headers = self.main.sink.headers.lock().clone();
-                    headers.video.clear();
-                    *sink.headers.lock() = headers;
                     spawn_lane(encoder, &config, sink, source, self.started, self.bitrate.clone())
                 })
                 .inspect_err(|e| log::warn!("Alertas de Twitch no disponibles en la emisión: {e:#}"))
                 .ok()?;
-            self.audio.write().push(lane.sink.clone());
+            // Los destinos que lleguen más tarde necesitan los metadatos y el audio ya enviados. Con el
+            // cerrojo de escritura puesto no se reparte audio entre la copia y el alta.
+            let mut audio = self.audio.write();
+            {
+                let main = self.main.sink.headers.lock();
+                let mut own = lane.sink.headers.lock();
+                own.metadata = main.metadata.clone();
+                own.audio = main.audio.clone();
+            }
+            audio.push(lane.sink.clone());
+            drop(audio);
             *slot = Some(lane);
         }
         slot.as_ref()

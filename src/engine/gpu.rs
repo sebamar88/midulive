@@ -330,6 +330,7 @@ mod tests {
     // Necesita el motor real (captura, compositor, codificador): solo existe en macOS por ahora.
     #[cfg(target_os = "macos")]
     #[test]
+    #[ignore = "necesita una GPU real: las máquinas virtuales de CI no publican su uso"]
     fn lee_el_uso_de_gpu() {
         // En cualquier Mac con GPU hay un IOAccelerator con estadísticas.
         let u = device_utilization(None).expect("uso de GPU");

@@ -80,6 +80,8 @@ struct Inner {
     /// Último fotograma de cada pantalla en captura (lo escribe el hilo de capturas).
     slots: Arc<Mutex<HashMap<CaptureKey, Arc<FrameSlot>>>>,
     commands: std::sync::mpsc::Sender<Command>,
+    /// Pide repintar la vista previa.
+    redraw: async_channel::Sender<()>,
     stream: Mutex<Option<Stream>>,
     /// Imágenes de archivo ya decodificadas (`None`: no se pudo leer).
     images: Mutex<HashMap<String, Option<PixelBuffer>>>,
@@ -470,6 +472,7 @@ impl Engine {
             fps: Mutex::new(config.video.fps),
             slots,
             commands,
+            redraw: tick_tx.clone(),
             stream: Mutex::default(),
             images: Mutex::default(),
             native_sizes: Mutex::default(),
@@ -492,7 +495,7 @@ impl Engine {
                 let Some(inner) = weak.upgrade() else { return };
                 let animating = inner.has_animation();
                 // Un último fotograma al acabar, con el estado reposado.
-                if (animating || was_animating) && inner.stream.lock().is_none() && *inner.preview_visible.lock() {
+                if (animating || was_animating) && *inner.preview_visible.lock() {
                     let _ = tick_tx.try_send(());
                 }
                 was_animating = animating;
@@ -529,7 +532,14 @@ impl Engine {
     }
 
     pub fn set_scenes(&self, _scenes: &[Scene]) {}
-    pub fn set_source_geometry(&self, _id: u64, _canvas: Canvas, _rect: Rect, _crop: Crop) {}
+    /// Un arrastre sólo cambia la geometría: no hace falta volver a sincronizar las capturas.
+    pub fn set_source_geometry(&self, id: u64, canvas: Canvas, rect: Rect, crop: Crop) {
+        let mut scene = self.inner.scene.lock();
+        if let Some(source) = Arc::make_mut(&mut scene).sources.iter_mut().find(|s| s.id == id) {
+            source.set_geometry(canvas, rect, crop);
+            let _ = self.inner.redraw.try_send(());
+        }
+    }
     pub fn set_transition(&self, _transition: TransitionSettings) {}
 
     pub fn in_transition(&self) -> bool {
@@ -901,6 +911,15 @@ mod tests {
             // constantes, se queja de «non monotonically increasing dts»: no es un fallo del archivo.
             let errors: Vec<_> = String::from_utf8_lossy(&frames.stderr).lines().filter(|l| !l.contains("non monotonically")).map(str::to_owned).collect();
             assert!(errors.is_empty(), "se decodifica entero sin errores: {errors:?}");
+            // El color decodificado es el de la escena: los dos planos NV12 llegan bien al codificador.
+            let pixel = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args(["-frames:v", "1", "-vf", "crop=2:2:100:100", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap()
+                .stdout;
+            assert!(pixel.len() >= 3 && pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60, "rojo: {pixel:?}");
         }
         assert!(std::fs::metadata(&path).is_ok_and(|m| m.len() > 5_000));
         engine.shutdown();
@@ -938,6 +957,21 @@ mod tests {
         assert_eq!(px(&frame, 100, 20), [255, 0, 0, 255], "el color (azul) va encima");
         assert_eq!(px(&frame, 300, 170), [0, 0, 0, 255], "fondo");
         assert_eq!(engine.native_size(image.id), Some((16.0, 16.0)));
+    }
+
+    #[test]
+    fn dragging_a_source_moves_it_in_the_preview() {
+        let mut config = Config::default();
+        let mut color = Source::new("Color", SourceKind::Color { rgb: 0xFFFFFF }, (10, 10));
+        (color.x, color.y, color.w, color.h) = (0.0, 0.0, 192.0, 108.0);
+        let id = color.id;
+        config.active_scene_mut().sources = vec![color];
+        let (engine, _preview) = Engine::new(&config);
+        engine.set_preview_size(Canvas::Main, 320, 180);
+        engine.set_source_geometry(id, Canvas::Main, (960.0, 540.0, 192.0, 108.0), Crop::default());
+        let frame = engine.preview_frame(Canvas::Main).unwrap();
+        assert_eq!(px(&frame, 5, 5), [0, 0, 0, 255], "ya no está en el origen");
+        assert_eq!(px(&frame, 170, 100), [255, 255, 255, 255], "está donde se soltó");
     }
 
     #[test]

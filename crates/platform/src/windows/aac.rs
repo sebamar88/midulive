@@ -42,13 +42,21 @@ pub struct AacEncoder {
 // `&mut self`, nunca desde dos hilos a la vez.
 unsafe impl Send for AacEncoder {}
 
+/// COM es por hilo: se crea en uno y se codifica en el del mezclador.
+fn init_com() {
+    thread_local! {
+        // SAFETY: si el hilo ya tenía COM iniciado de otro modo, el error se ignora.
+        static COM: () = unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); };
+    }
+    COM.with(|_| {});
+}
+
 fn start_media_foundation() {
+    init_com();
     static START: Once = Once::new();
     START.call_once(|| {
-        // SAFETY: inicializa COM y Media Foundation una sola vez; si COM ya estaba iniciado de otro
-        // modo, `CoInitializeEx` devuelve un error que se ignora.
+        // SAFETY: inicializa Media Foundation una sola vez.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         }
     });
@@ -170,6 +178,7 @@ impl AacEncoder {
         if pcm.len() != self.frames_per_packet as usize * 2 {
             return Err(PARAM_ERR);
         }
+        init_com();
         let bytes = self.to_pcm16(pcm);
         // SAFETY: el búfer y la muestra son nuevos y de este hilo; la memoria bloqueada no se usa tras `Unlock`.
         unsafe {
