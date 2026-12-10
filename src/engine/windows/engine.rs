@@ -61,6 +61,9 @@ enum Command {
 struct AudioSessions {
     mic: Option<(Option<String>, AudioCapture)>,
     system: Option<AudioCapture>,
+    /// Lo que piden los ajustes, para reintentar si el dispositivo no se pudo abrir.
+    wanted_mic: Option<Option<String>>,
+    wanted_system: bool,
 }
 
 #[derive(Default)]
@@ -504,7 +507,9 @@ impl Engine {
         if let Err(e) = ticker {
             log::error!("No se pudo crear el hilo de la vista previa: {e}");
         }
-        (Self { inner }, preview_rx)
+        let engine = Self { inner };
+        engine.apply_audio(&config.audio);
+        (engine, preview_rx)
     }
 
     pub fn mixer(&self) -> &Arc<Mixer> {
@@ -573,6 +578,8 @@ impl Engine {
         mixer.system.set_muted(audio.system_muted);
         let mut sessions = self.inner.audio.lock();
         let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());
+        sessions.wanted_mic = want_mic.clone();
+        sessions.wanted_system = audio.system_enabled;
         let have_mic = sessions.mic.as_ref().map(|(device, _)| device.clone());
         if want_mic != have_mic {
             close(sessions.mic.take().map(|(_, capture)| capture));
@@ -615,6 +622,15 @@ impl Engine {
         if stale_system.is_some() && sessions.system.is_some() {
             close(sessions.system.take());
             mixer.system.clear();
+            sessions.system = open_audio(None, true, &mixer.system);
+        }
+        // Lo que no se pudo abrir (dispositivo desenchufado) se reintenta.
+        if sessions.mic.is_none()
+            && let Some(device) = sessions.wanted_mic.clone()
+        {
+            sessions.mic = open_audio(device.as_deref(), false, &mixer.mic).map(|capture| (device, capture));
+        }
+        if sessions.system.is_none() && sessions.wanted_system {
             sessions.system = open_audio(None, true, &mixer.system);
         }
     }
@@ -957,6 +973,22 @@ mod tests {
         assert_eq!(px(&frame, 100, 20), [255, 0, 0, 255], "el color (azul) va encima");
         assert_eq!(px(&frame, 300, 170), [0, 0, 0, 255], "fondo");
         assert_eq!(engine.native_size(image.id), Some((16.0, 16.0)));
+    }
+
+    #[test]
+    fn configured_audio_starts_with_the_engine_and_is_retried() {
+        let mut config = Config::default();
+        config.audio.mic_enabled = false;
+        config.audio.system_enabled = true;
+        let (engine, _preview) = Engine::new(&config);
+        assert!(engine.inner.audio.lock().wanted_system, "se aplican los ajustes al arrancar");
+        // Sin salida de audio (CI) no hay nada que abrir.
+        if platform::audio::default_device(false).is_none() {
+            return;
+        }
+        close(engine.inner.audio.lock().system.take());
+        engine.check_audio_devices();
+        assert!(engine.inner.audio.lock().system.is_some(), "se reintenta lo que no está abierto");
     }
 
     #[test]
