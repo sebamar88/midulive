@@ -309,7 +309,7 @@ pub fn render(layers: &[Layer], width: usize, height: usize, background: u32) ->
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return None;
     }
-    let gpu = gpu::get()?;
+    let gpu = gpu::get().filter(|g| !g.software)?;
     let pipeline = pipeline(gpu)?;
     let target = GpuImage::new(gpu, width, height)?;
     let device = gpu.device();
@@ -317,14 +317,14 @@ pub fn render(layers: &[Layer], width: usize, height: usize, background: u32) ->
     let mut sources = Vec::with_capacity(layers.len());
     for layer in layers {
         sources.push(match &layer.content {
-            Content::Frame(frame) => Some(frame.gpu_texture(gpu)?),
+            Content::Frame(frame) => frame.gpu_texture(gpu),
             Content::Color(_) => None,
         });
     }
     let mut views = Vec::with_capacity(sources.len());
     for source in &sources {
         views.push(match source {
-            Some(image) => Some(image.view(gpu)?),
+            Some(image) => image.view(gpu),
             None => None,
         });
     }
@@ -351,6 +351,10 @@ pub fn render(layers: &[Layer], width: usize, height: usize, background: u32) ->
             let canvas = [width as f32, height as f32, 0.0, 0.0];
             for (layer, view) in layers.iter().zip(&views) {
                 let Some(quad) = bounds(layer, width, height) else { continue };
+                // Una capa que no se pudo subir a la GPU se omite en vez de mandar toda la escena a la CPU.
+                if matches!(layer.content, Content::Frame(_)) && view.is_none() {
+                    continue;
+                }
                 let opacity = layer.opacity.clamp(0.0, 1.0);
                 let shape = layer.shape;
                 let mut params = Params {
@@ -458,7 +462,7 @@ pub fn to_nv12(frame: &PixelBuffer, out: &mut Vec<u8>) -> bool {
     if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
         return false;
     }
-    let Some(gpu) = gpu::get() else { return false };
+    let Some(gpu) = gpu::get().filter(|g| !g.software) else { return false };
     let (Some(pipeline), Some(source)) = (pipeline(gpu), frame.gpu_texture(gpu)) else { return false };
     let Some(view) = source.view(gpu) else { return false };
     static PLANES: Mutex<Option<((usize, usize), Planes)>> = Mutex::new(None);

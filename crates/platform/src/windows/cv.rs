@@ -73,7 +73,7 @@ impl PixelBuffer {
     pub fn id(&self) -> usize {
         match &self.storage {
             Storage::Cpu { data, .. } => data.as_ptr() as usize,
-            Storage::Gpu(image) => Arc::as_ptr(image) as usize,
+            Storage::Gpu(image) => image.id(),
         }
     }
 

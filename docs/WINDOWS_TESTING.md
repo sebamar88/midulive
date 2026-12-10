@@ -35,6 +35,12 @@ Checks that need other machines:
 - 4K and larger canvases: `render` rejects anything above 16384 px; check 3840x2160 at 60 fps.
 - Memory: every captured frame is a new 14 MB texture at 1440p. Watch GPU memory in Task Manager during a long stream.
 - Zero-copy to the encoder (passing the NV12 texture to the MFT with `IMFDXGIDeviceManager`) is not done: the frame is read back and copied into a memory sample. It costs about 9 % of one core at 1080p60 on the development machine.
+- Without a hardware D3D11 device (WARP), the GPU compositor and the NV12 shader are not used: the CPU compositor runs instead. Capture frames are still GPU textures, so every CPU read does a readback. Test on a VM or a remote desktop session.
+- `GpuImage::read_back` creates a new staging texture on each call and holds the context lock while the GPU drains. With the preview on, expect small stalls in capture callbacks. A pooled staging texture would help.
+- Render targets, capture textures and staging textures are created and released every frame. A small pool would cut driver churn at 4K60.
+- A layer whose texture cannot be created (for example an image larger than 16384 px) is skipped in the GPU path, with no log line.
+- Small shadows are sharper on the GPU than on the CPU, and the GPU rounds NV12 values to nearest while the CPU truncates. The parity tests tolerate both.
+- Shaders are compiled as shader model 5, so feature level 10 hardware cannot use the GPU path.
 - `frame_health` (called by the UI) reads a whole captured frame back to sample a few pixels. It is cheap at the UI refresh rate but wasteful: a sampled read would be better.
 
 Benchmark: `cargo test --release cpu_cost -- --ignored --nocapture` records 1080p60 for 15 s and prints the process CPU. Results on a Ryzen 7 9800X3D (16 threads), RTX 4080 SUPER, 2560x1440 capture, hardware encoder:
