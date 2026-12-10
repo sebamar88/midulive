@@ -13,9 +13,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_STAGING, D3D11_BIND_RENDER_TARGET, ID3D11RenderTargetView, ID3D11Texture2D, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
     D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+    D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D, ID3D11DeviceContext, ID3D11ShaderResourceView,
     ID3D11BlendState, ID3D11Buffer, ID3D11PixelShader, ID3D11RasterizerState, ID3D11SamplerState, ID3D11VertexShader,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::s;
 
 /// Forma a la que se recorta una capa (px de lienzo).
@@ -478,33 +479,7 @@ pub fn to_nv12(frame: &PixelBuffer, out: &mut Vec<u8>) -> bool {
         // SAFETY: todos los objetos son del dispositivo de `gpu`; el contexto está en exclusiva y los
         // mapeos se liberan antes de salir, leyendo solo dentro de los límites que da `RowPitch`.
         unsafe {
-            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            context.VSSetShader(&pipeline.vertex, None);
-            context.VSSetConstantBuffers(0, Some(&[Some(pipeline.params.clone())]));
-            context.PSSetConstantBuffers(0, Some(&[Some(pipeline.params.clone())]));
-            context.PSSetSamplers(0, Some(&[Some(pipeline.sampler.clone())]));
-            context.PSSetShaderResources(0, Some(&[Some(view)]));
-            context.RSSetState(&pipeline.rasterizer);
-            context.OMSetBlendState(&pipeline.opaque, Some(&[0.0; 4]), 0xFFFF_FFFF);
-            let passes = [
-                (&planes.y_view, &pipeline.pixel_y, width, height),
-                (&planes.uv_view, &pipeline.pixel_uv, width / 2, height / 2),
-            ];
-            for (target, shader, w, h) in passes {
-                let params = Params {
-                    quad: [0.0, 0.0, w as f32, h as f32],
-                    layer: [0.0, 0.0, w as f32, h as f32],
-                    canvas: [w as f32, h as f32, 0.0, 0.0],
-                    ..Default::default()
-                };
-                context.UpdateSubresource(&pipeline.params, 0, None, (&params as *const Params).cast(), 0, 0);
-                context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-                context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
-                context.PSSetShader(shader, None);
-                context.Draw(4, 0);
-            }
-            context.PSSetShaderResources(0, Some(&[None]));
-            context.OMSetRenderTargets(None, None);
+            draw_planes(context, pipeline, view, &planes.y_view, &planes.uv_view, width, height);
             let (luma, chroma) = out.split_at_mut(width * height);
             let copies: [(&ID3D11Texture2D, &ID3D11Texture2D, usize, usize, &mut [u8]); 2] = [
                 (&planes.y_staging, &planes.y, width, height, luma),
@@ -526,6 +501,92 @@ pub fn to_nv12(frame: &PixelBuffer, out: &mut Vec<u8>) -> bool {
             true
         }
     })
+}
+
+/// Dibuja en `y_view` y `uv_view` los dos planos NV12 de la imagen `view`.
+///
+/// # Safety
+/// Todos los objetos son del mismo dispositivo y `context` está en exclusiva.
+unsafe fn draw_planes(
+    context: &ID3D11DeviceContext,
+    pipeline: &Pipeline,
+    view: ID3D11ShaderResourceView,
+    y_view: &ID3D11RenderTargetView,
+    uv_view: &ID3D11RenderTargetView,
+    width: usize,
+    height: usize,
+) {
+    // SAFETY: lo garantiza el que llama.
+    unsafe {
+        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        context.VSSetShader(&pipeline.vertex, None);
+        context.VSSetConstantBuffers(0, Some(&[Some(pipeline.params.clone())]));
+        context.PSSetConstantBuffers(0, Some(&[Some(pipeline.params.clone())]));
+        context.PSSetSamplers(0, Some(&[Some(pipeline.sampler.clone())]));
+        context.PSSetShaderResources(0, Some(&[Some(view)]));
+        context.RSSetState(&pipeline.rasterizer);
+        context.OMSetBlendState(&pipeline.opaque, Some(&[0.0; 4]), 0xFFFF_FFFF);
+        let passes = [
+            (y_view, &pipeline.pixel_y, width, height),
+            (uv_view, &pipeline.pixel_uv, width / 2, height / 2),
+        ];
+        for (target, shader, w, h) in passes {
+            let params = Params {
+                quad: [0.0, 0.0, w as f32, h as f32],
+                layer: [0.0, 0.0, w as f32, h as f32],
+                canvas: [w as f32, h as f32, 0.0, 0.0],
+                ..Default::default()
+            };
+            context.UpdateSubresource(&pipeline.params, 0, None, (&params as *const Params).cast(), 0, 0);
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w as f32, Height: h as f32, MaxDepth: 1.0, ..Default::default() }]));
+            context.PSSetShader(shader, None);
+            context.Draw(4, 0);
+        }
+        context.PSSetShaderResources(0, Some(&[None]));
+        context.OMSetRenderTargets(None, None);
+    }
+}
+
+/// Como `to_nv12`, pero el resultado es una textura NV12 que se queda en la GPU, para el codificador de
+/// hardware. `None` si no hay GPU o el tamaño no es par.
+pub fn to_nv12_texture(frame: &PixelBuffer) -> Option<ID3D11Texture2D> {
+    let (width, height) = (frame.width(), frame.height());
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return None;
+    }
+    let gpu = gpu::get().filter(|g| !g.software)?;
+    let pipeline = pipeline(gpu)?;
+    let view = frame.gpu_texture(gpu)?.view(gpu)?;
+    // shortcut: textura nueva por fotograma porque el MFT asíncrono la retiene; reutilizarlas de un
+    // fondo si la memoria de vídeo oscila a 4K60.
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: u32::try_from(width).ok()?,
+        Height: u32::try_from(height).ok()?,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    // SAFETY: `desc` es válido y `texture` recibe la textura nueva.
+    unsafe { gpu.device().CreateTexture2D(&desc, None, Some(&mut texture)).ok()? };
+    let texture = texture?;
+    // En una textura NV12 el formato de la vista elige el plano: R8 el Y y R8G8 el UV.
+    let plane = |format| -> Option<ID3D11RenderTargetView> {
+        let desc = D3D11_RENDER_TARGET_VIEW_DESC { Format: format, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+        let mut view = None;
+        // SAFETY: `texture` tiene `BIND_RENDER_TARGET` y el formato es el de uno de sus planos.
+        unsafe { gpu.device().CreateRenderTargetView(&texture, Some(&desc), Some(&mut view)).ok()? };
+        view
+    };
+    let (y_view, uv_view) = (plane(DXGI_FORMAT_R8_UNORM)?, plane(DXGI_FORMAT_R8G8_UNORM)?);
+    // SAFETY: objetos del dispositivo de `gpu`, con el contexto en exclusiva.
+    gpu.with_context(|context| unsafe { draw_planes(context, pipeline, view, &y_view, &uv_view, width, height) });
+    Some(texture)
 }
 
 #[cfg(test)]

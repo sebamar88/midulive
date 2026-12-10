@@ -24,7 +24,7 @@ Also watch for:
 
 ## GPU compositing
 
-Captured frames stay in a D3D11 texture (`platform::gpu`), layers are drawn by a pixel shader (`platform::render`), and BGRA to NV12 conversion also runs on the GPU. Only the NV12 frame (3 MB at 1080p) comes back to memory for the encoder. The CPU compositor (`compose::render_cpu`) is still the fallback and the reference in tests. Text, chat, alerts, video files, camera and web frames are made on the CPU and uploaded once per frame.
+Captured frames stay in a D3D11 texture (`platform::gpu`), layers are drawn by a pixel shader (`platform::render`), and BGRA to NV12 conversion also runs on the GPU. A hardware encoder reads that NV12 texture directly (`IMFDXGIDeviceManager`), so the video frame does not come back to memory. The software encoder, and a hardware encoder that refuses the shared device, still get a memory copy and log `El codificador de vídeo recibe los fotogramas por memoria`. The CPU compositor (`compose::render_cpu`) is still the fallback and the reference in tests. Text, chat, alerts, video files, camera and web frames are made on the CPU and uploaded once per frame.
 
 Checks that need other machines:
 
@@ -34,7 +34,7 @@ Checks that need other machines:
 - Intel and AMD iGPUs: the parity tests `the_gpu_compositor_matches_the_cpu_one` and `nv12_from_the_gpu_matches_the_cpu_conversion` pass on NVIDIA. Run them on AMD and Intel (small differences in filtering or `erf` precision could exceed the tolerances).
 - 4K and larger canvases: `render` rejects anything above 16384 px; check 3840x2160 at 60 fps.
 - Memory: every captured frame is a new 14 MB texture at 1440p. Watch GPU memory in Task Manager during a long stream.
-- Zero-copy to the encoder (passing the NV12 texture to the MFT with `IMFDXGIDeviceManager`) is not done: the frame is read back and copied into a memory sample. It costs about 9 % of one core at 1080p60 on the development machine.
+- Zero-copy to the encoder was tested only on NVIDIA (NVENC). On AMD, Intel and laptops with two GPUs, check that the log does not say the encoder gets frames from memory, and that colors are right in the recording.
 - Without a hardware D3D11 device (WARP), the GPU compositor and the NV12 shader are not used: the CPU compositor runs instead. Capture frames are still GPU textures, so every CPU read does a readback. Test on a VM or a remote desktop session.
 - `GpuImage::read_back` creates a new staging texture on each call and holds the context lock while the GPU drains. With the preview on, expect small stalls in capture callbacks. A pooled staging texture would help.
 - Render targets, capture textures and staging textures are created and released every frame. A small pool would cut driver churn at 4K60.
@@ -50,6 +50,7 @@ Benchmark: `cargo test --release cpu_cost -- --ignored --nocapture` records 1080
 | CPU compositor (before) | 191 % of a core | 206 % |
 | GPU capture and compositor | 43 % | 36 % |
 | Plus GPU NV12 conversion | 9 % | 10 % |
+| Plus NV12 texture straight into the encoder | 2 % | 2 % |
 
 Run it on a 4-core laptop and on a 4K monitor, and compare with OBS on the same scene. The benchmark has no UI, so the preview is not rendered; with the app open the preview adds one render and a small readback.
 

@@ -7,7 +7,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFAttributes, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
+    ICodecAPI, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
     METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
@@ -17,8 +17,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, IMF2DBuffer, MF_SA_D3D11_AWARE, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFT_MESSAGE_SET_D3D_MANAGER,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
 use windows::core::{GUID, Interface};
@@ -69,6 +71,8 @@ pub struct H264Encoder {
     /// Entradas que el MFT asíncrono ha pedido y aún no se han usado.
     need_input: u32,
     provides_samples: bool,
+    /// El MFT lee texturas del dispositivo compartido: el fotograma no pasa por memoria.
+    d3d: Option<IMFDXGIDeviceManager>,
     nv12: Vec<u8>,
     avcc_config: Option<Vec<u8>>,
 }
@@ -193,6 +197,53 @@ fn to_avcc(annex_b: &[u8]) -> (Vec<u8>, bool, Option<Vec<u8>>, Option<Vec<u8>>) 
 
 // ---------- Codificador ----------
 
+/// Da al MFT el dispositivo D3D11 compartido. Falla si no admite texturas o es de otra GPU.
+fn attach_device(transform: &IMFTransform, attributes: Option<&IMFAttributes>) -> Result<IMFDXGIDeviceManager, String> {
+    // SAFETY: atributo escalar.
+    if attributes.is_none_or(|a| unsafe { a.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) == 0) {
+        return Err("el codificador no admite texturas D3D11".into());
+    }
+    let gpu = super::gpu::get().filter(|g| !g.software).ok_or("sin GPU para D3D11")?;
+    // SAFETY: los punteros de salida son locales; el MFT retiene su propia referencia al gestor.
+    unsafe {
+        let (mut token, mut manager) = (0u32, None);
+        MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(|e| msg("gestor D3D", e))?;
+        let manager = manager.ok_or("sin gestor D3D")?;
+        manager.ResetDevice(gpu.device(), token).map_err(|e| msg("dispositivo D3D", e))?;
+        transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize).map_err(|e| msg("gestor D3D en el MFT", e))?;
+        Ok(manager)
+    }
+}
+
+/// Muestra que apunta a la textura, sin copiarla.
+fn texture_sample(texture: &ID3D11Texture2D) -> Result<IMFSample, String> {
+    // SAFETY: `texture` es una textura válida; la muestra la retiene mientras viva.
+    unsafe {
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false).map_err(|e| msg("búfer de textura", e))?;
+        let length = buffer.cast::<IMF2DBuffer>().and_then(|b| b.GetContiguousLength()).map_err(|e| msg("tamaño de textura", e))?;
+        buffer.SetCurrentLength(length).map_err(|e| msg("longitud", e))?;
+        let sample = MFCreateSample().map_err(|e| msg("muestra", e))?;
+        sample.AddBuffer(&buffer).map_err(|e| msg("añadir búfer", e))?;
+        Ok(sample)
+    }
+}
+
+/// Muestra con una copia en memoria del fotograma NV12.
+fn memory_sample(nv12: &[u8]) -> Result<IMFSample, String> {
+    // SAFETY: el búfer y la muestra son nuevos; la memoria bloqueada no se usa tras `Unlock`.
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(nv12.len() as u32).map_err(|e| msg("búfer", e))?;
+        let mut data = std::ptr::null_mut();
+        buffer.Lock(&mut data, None, None).map_err(|e| msg("bloquear búfer", e))?;
+        std::ptr::copy_nonoverlapping(nv12.as_ptr(), data, nv12.len());
+        buffer.Unlock().map_err(|e| msg("liberar búfer", e))?;
+        buffer.SetCurrentLength(nv12.len() as u32).map_err(|e| msg("longitud", e))?;
+        let sample = MFCreateSample().map_err(|e| msg("muestra", e))?;
+        sample.AddBuffer(&buffer).map_err(|e| msg("añadir búfer", e))?;
+        Ok(sample)
+    }
+}
+
 fn activate_candidates(hardware: bool) -> Vec<IMFTransform> {
     let mut out = Vec::new();
     if hardware {
@@ -264,9 +315,10 @@ impl H264Encoder {
         }
         start_media_foundation();
         let mut last_error = String::from("no hay codificador H.264 disponible");
-        for hardware in [true, false].into_iter().filter(|hw| config.prefer_hardware || !hw) {
+        // Primero un MFT de hardware que acepte texturas; después, entrada por memoria.
+        for (hardware, d3d) in [(true, true), (true, false), (false, false)].into_iter().filter(|(hw, _)| config.prefer_hardware || !hw) {
             for transform in activate_candidates(hardware) {
-                match Self::configure(transform, config, hardware) {
+                match Self::configure(transform, config, hardware, d3d) {
                     Ok(encoder) => return Ok(encoder),
                     Err(e) => last_error = e,
                 }
@@ -275,7 +327,7 @@ impl H264Encoder {
         Err(last_error)
     }
 
-    fn configure(transform: IMFTransform, config: &EncoderConfig, hardware: bool) -> Result<Self, String> {
+    fn configure(transform: IMFTransform, config: &EncoderConfig, hardware: bool, d3d: bool) -> Result<Self, String> {
         // SAFETY: configuración del MFT con objetos propios; los tipos de medio viven hasta que
         // `SetOutputType` y `SetInputType` los copian.
         unsafe {
@@ -284,6 +336,7 @@ impl H264Encoder {
             if is_async {
                 attributes.as_ref().expect("atributos").SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1).map_err(|e| msg("desbloquear MFT", e))?;
             }
+            let d3d = if d3d { Some(attach_device(&transform, attributes.as_ref())?) } else { None };
             let profile = match config.profile {
                 Profile::Baseline => 66,
                 Profile::Main => 77,
@@ -333,10 +386,16 @@ impl H264Encoder {
                 config: config.clone(),
                 need_input: 0,
                 provides_samples,
+                d3d,
                 nv12: Vec::new(),
                 avcc_config: None,
             })
         }
+    }
+
+    /// El codificador recibe texturas: ningún fotograma baja a memoria.
+    pub fn uses_gpu_input(&self) -> bool {
+        self.d3d.is_some()
     }
 
     pub fn is_hardware(&self) -> bool {
@@ -373,17 +432,23 @@ impl H264Encoder {
                 self.config.height
             ));
         }
+        if self.d3d.is_some()
+            && let Some(texture) = super::render::to_nv12_texture(frame)
+        {
+            let sample = texture_sample(&texture)?;
+            return self.submit(sample, pts_ms);
+        }
         let mut nv12 = std::mem::take(&mut self.nv12);
         // En la GPU si se puede; si no, en CPU.
         if !super::render::to_nv12(frame, &mut nv12) {
             bgra_to_nv12(frame, &mut nv12)?;
         }
-        let result = self.submit(&nv12, pts_ms);
+        let sample = memory_sample(&nv12);
         self.nv12 = nv12;
-        result
+        self.submit(sample?, pts_ms)
     }
 
-    fn submit(&mut self, nv12: &[u8], pts_ms: u64) -> Result<Vec<EncodedFrame>, String> {
+    fn submit(&mut self, sample: IMFSample, pts_ms: u64) -> Result<Vec<EncodedFrame>, String> {
         let mut frames = Vec::new();
         if self.events.is_some() {
             // Asíncrono: se espera a que el MFT pida entrada, recogiendo la salida que entregue entretanto.
@@ -399,16 +464,8 @@ impl H264Encoder {
             }
             self.need_input -= 1;
         }
-        // SAFETY: el búfer y la muestra son nuevos; la memoria bloqueada no se usa tras `Unlock`.
+        // SAFETY: la muestra es nueva y válida.
         unsafe {
-            let buffer = MFCreateMemoryBuffer(nv12.len() as u32).map_err(|e| msg("búfer", e))?;
-            let mut data = std::ptr::null_mut();
-            buffer.Lock(&mut data, None, None).map_err(|e| msg("bloquear búfer", e))?;
-            std::ptr::copy_nonoverlapping(nv12.as_ptr(), data, nv12.len());
-            buffer.Unlock().map_err(|e| msg("liberar búfer", e))?;
-            buffer.SetCurrentLength(nv12.len() as u32).map_err(|e| msg("longitud", e))?;
-            let sample = MFCreateSample().map_err(|e| msg("muestra", e))?;
-            sample.AddBuffer(&buffer).map_err(|e| msg("añadir búfer", e))?;
             sample.SetSampleTime(pts_ms as i64 * 10_000).map_err(|e| msg("marca de tiempo", e))?;
             sample.SetSampleDuration(10_000_000 / i64::from(self.config.fps.max(1))).map_err(|e| msg("duración", e))?;
             self.transform.ProcessInput(0, &sample, 0).map_err(|e| msg("ProcessInput", e))?;
@@ -675,6 +732,7 @@ mod tests {
     fn the_hardware_encoder_produces_a_decodable_stream() {
         let mut encoder = H264Encoder::new(&config(true)).expect("crear codificador");
         assert!(encoder.is_hardware(), "se esperaba hardware");
+        assert!(encoder.uses_gpu_input(), "se esperaba entrada por textura");
         let frames = encode_clip(&mut encoder, 90);
         assert!(frames.len() >= 80, "{} fotogramas", frames.len());
         assert!(frames.iter().any(|f| f.keyframe));
