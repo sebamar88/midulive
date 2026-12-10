@@ -1,15 +1,23 @@
 name: CI
 
-# Compila y prueba en macOS y Windows en cada PR y cada push a main. Los tests que
-# necesitan cámara, micrófono o pantalla real están marcados `#[ignore]`.
+# Compila y prueba en macOS y Windows en cada PR, cada push a main y a mano. Los tests
+# que necesitan cámara, micrófono o pantalla real están marcados `#[ignore]`.
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   test:
@@ -27,4 +35,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
