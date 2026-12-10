@@ -75,18 +75,29 @@ pub struct H264Encoder {
     d3d: Option<IMFDXGIDeviceManager>,
     nv12: Vec<u8>,
     avcc_config: Option<Vec<u8>>,
+    /// Fotogramas ya sacados del MFT en una llamada que falló: salen con la siguiente.
+    ready: Vec<EncodedFrame>,
 }
 
 // SAFETY: el MFT y sus interfaces son agile (se usan desde cualquier hilo) y todos los usos pasan por
 // `&mut self`, nunca desde dos hilos a la vez.
 unsafe impl Send for H264Encoder {}
 
+/// COM es por hilo: hay que llamarlo en cada hilo que use Media Foundation.
+pub(super) fn init_com() {
+    thread_local! {
+        // SAFETY: si el hilo ya tenía COM iniciado de otro modo, el error se ignora.
+        static COM: () = unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); };
+    }
+    COM.with(|_| {});
+}
+
 pub(super) fn start_media_foundation() {
+    init_com();
     static START: Once = Once::new();
     START.call_once(|| {
-        // SAFETY: inicializa COM y Media Foundation una vez; si COM ya estaba iniciado de otro modo se ignora.
+        // SAFETY: inicializa Media Foundation una sola vez.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         }
     });
@@ -389,6 +400,7 @@ impl H264Encoder {
                 d3d,
                 nv12: Vec::new(),
                 avcc_config: None,
+                ready: Vec::new(),
             })
         }
     }
@@ -432,6 +444,7 @@ impl H264Encoder {
                 self.config.height
             ));
         }
+        init_com();
         if self.d3d.is_some()
             && let Some(texture) = super::render::to_nv12_texture(frame)
         {
@@ -449,12 +462,23 @@ impl H264Encoder {
     }
 
     fn submit(&mut self, sample: IMFSample, pts_ms: u64) -> Result<Vec<EncodedFrame>, String> {
-        let mut frames = Vec::new();
+        let mut frames = std::mem::take(&mut self.ready);
+        match self.feed(sample, pts_ms, &mut frames) {
+            Ok(()) => Ok(frames),
+            Err(e) => {
+                self.ready = frames;
+                Err(e)
+            }
+        }
+    }
+
+    /// Entrega una muestra al MFT y añade a `frames` lo que vaya saliendo.
+    fn feed(&mut self, sample: IMFSample, pts_ms: u64, frames: &mut Vec<EncodedFrame>) -> Result<(), String> {
         if self.events.is_some() {
             // Asíncrono: se espera a que el MFT pida entrada, recogiendo la salida que entregue entretanto.
             let deadline = Instant::now() + ASYNC_WAIT;
             while self.need_input == 0 {
-                self.pump_events(&mut frames)?;
+                self.pump_events(frames)?;
                 if self.need_input == 0 {
                     if Instant::now() > deadline {
                         return Err("el codificador no pide más fotogramas".into());
@@ -471,11 +495,10 @@ impl H264Encoder {
             self.transform.ProcessInput(0, &sample, 0).map_err(|e| msg("ProcessInput", e))?;
         }
         if self.events.is_some() {
-            self.pump_events(&mut frames)?;
+            self.pump_events(frames)
         } else {
-            self.drain_sync(&mut frames)?;
+            self.drain_sync(frames)
         }
-        Ok(frames)
     }
 
     /// Atiende los eventos pendientes de un MFT asíncrono sin bloquear.
@@ -565,7 +588,7 @@ impl H264Encoder {
     /// Termina el flujo: obliga al codificador a entregar lo que retiene (tiene un retardo de varios
     /// fotogramas) y lo devuelve.
     pub fn flush(&mut self) -> Result<Vec<EncodedFrame>, String> {
-        let mut frames = Vec::new();
+        let mut frames = std::mem::take(&mut self.ready);
         // SAFETY: mensaje de control sobre un MFT válido.
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }.map_err(|e| msg("drenar", e))?;
         if self.events.is_some() {
@@ -589,6 +612,7 @@ impl H264Encoder {
         // SAFETY: mensaje de control sobre un MFT válido.
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.map_err(|e| msg("vaciar", e))?;
         self.need_input = 0;
+        self.ready.clear();
         Ok(())
     }
 }
@@ -719,6 +743,15 @@ mod tests {
             keyframes_after_first_second += usize::from(frame.pts_ms > 100 && frame.keyframe);
         }
         assert!(keyframes_after_first_second >= 1, "la petición no produjo una clave");
+    }
+
+    #[test]
+    fn frames_held_back_after_an_error_come_out_with_the_next_call() {
+        let mut encoder = H264Encoder::new(&config(false)).expect("crear");
+        let held = EncodedFrame { nalus: vec![1], keyframe: false, pts_ms: 7 };
+        encoder.ready.push(held.clone());
+        let frames = encoder.encode(&solid(640, 360, [0; 4]), 40).expect("codificar");
+        assert_eq!(frames.first(), Some(&held));
     }
 
     #[test]

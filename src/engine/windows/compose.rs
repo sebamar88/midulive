@@ -236,25 +236,29 @@ fn paint_layer(canvas: &mut [u8], width: usize, height: usize, layer: &Layer) {
 fn paint_shadow(canvas: &mut [u8], width: usize, height: usize, layer: &Layer, blur: f32, alpha: f32) {
     let Some(shape) = layer.shape else { return };
     let Some((x0, y0, x1, y1)) = bounds(layer, width, height, 0.0) else { return };
-    let (bw, bh) = (x1 - x0, y1 - y0);
+    // Tres pasadas de desenfoque de caja ≈ gaussiano con desviación `blur / 2`.
+    let radius = ((blur / 2.0) * 0.8).round().max(1.0) as usize;
+    // La máscara sobresale del lienzo lo que alcanza el desenfoque: si se recortara, la sombra de una
+    // capa que se sale se aclararía junto al borde.
+    let pad = radius * 3;
+    let (bw, bh) = (x1 - x0 + 2 * pad, y1 - y0 + 2 * pad);
+    let (left, top) = (x0 as f32 - pad as f32, y0 as f32 - pad as f32);
     let (cx, cy) = (layer.x + layer.w / 2.0, layer.y + layer.h / 2.0);
     let mut mask = vec![0f32; bw * bh];
     for y in 0..bh {
         for x in 0..bw {
             let silhouette = Shape { border: 0.0, ..shape };
-            mask[y * bw + x] = coverage(&silhouette, cx, cy, (x0 + x) as f32 + 0.5, (y0 + y) as f32 + 0.5).0;
+            mask[y * bw + x] = coverage(&silhouette, cx, cy, left + x as f32 + 0.5, top + y as f32 + 0.5).0;
         }
     }
-    // Tres pasadas de desenfoque de caja ≈ gaussiano con desviación `blur / 2`.
-    let radius = ((blur / 2.0) * 0.8).round().max(1.0) as usize;
     for _ in 0..3 {
         box_blur(&mut mask, bw, bh, radius);
     }
     let opacity = layer.opacity.clamp(0.0, 1.0) * alpha;
-    for y in 0..bh {
+    for y in 0..y1 - y0 {
         let row = &mut canvas[((y0 + y) * width + x0) * 4..((y0 + y) * width + x1) * 4];
-        for x in 0..bw {
-            blend(&mut row[x * 4..x * 4 + 4], 0.0, 0.0, 0.0, mask[y * bw + x] * opacity);
+        for x in 0..x1 - x0 {
+            blend(&mut row[x * 4..x * 4 + 4], 0.0, 0.0, 0.0, mask[(y + pad) * bw + x + pad] * opacity);
         }
     }
 }
@@ -297,6 +301,30 @@ fn blur_line(line: &mut [f32], scratch: &mut [f32], radius: usize, window: f32) 
 mod tests {
     use super::*;
     use crate::config::{Crop, Effects, SourceKind};
+
+    #[test]
+    fn a_shadow_does_not_fade_at_the_canvas_edge() {
+        // El valor en la columna central de una sombra, entera dentro del lienzo y a medias fuera.
+        let center = |x: f32| {
+            let shape = Shape { w: 40.0, h: 40.0, radius: 0.0, border: 0.0, border_rgb: 0 };
+            let layer = Layer {
+                content: Content::Color(0),
+                x,
+                y: 20.0,
+                w: 80.0,
+                h: 80.0,
+                opacity: 1.0,
+                region: FULL_REGION,
+                shape: Some(shape),
+                shadow: Some((20.0, 1.0)),
+            };
+            let frame = render_cpu(&[layer], 200, 120, 0xFFFFFF).unwrap();
+            let lock = frame.lock_read().unwrap();
+            let plane = lock.plane(0).unwrap();
+            plane.data[60 * plane.stride + (x + 40.0) as usize * 4]
+        };
+        assert!(center(-40.0).abs_diff(center(60.0)) <= 1, "{} frente a {}", center(-40.0), center(60.0));
+    }
 
     fn solid(w: usize, h: usize, bgra: [u8; 4]) -> PixelBuffer {
         PixelBuffer::from_bgra(w, h, w * 4, bgra.repeat(w * h)).unwrap()

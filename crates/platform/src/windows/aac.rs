@@ -3,17 +3,17 @@
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::Once;
 use windows::Win32::Media::MediaFoundation::{
     IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
-    MFSTARTUP_FULL, MFStartup, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
 };
 use windows::core::GUID;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use super::video::{init_com, start_media_foundation};
 
 /// `CLSID_AACMFTEncoder` de wmcodecdsp.h (el crate `windows` no lo define).
 const CLSID_AAC_MFT_ENCODER: GUID = GUID::from_u128(0x93af0c51_2275_45d2_a35b_f2ba21caed00);
@@ -41,26 +41,6 @@ pub struct AacEncoder {
 // SAFETY: el MFT no está ligado a un hilo (es del tipo «both») y todos los usos pasan por
 // `&mut self`, nunca desde dos hilos a la vez.
 unsafe impl Send for AacEncoder {}
-
-/// COM es por hilo: se crea en uno y se codifica en el del mezclador.
-fn init_com() {
-    thread_local! {
-        // SAFETY: si el hilo ya tenía COM iniciado de otro modo, el error se ignora.
-        static COM: () = unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); };
-    }
-    COM.with(|_| {});
-}
-
-fn start_media_foundation() {
-    init_com();
-    static START: Once = Once::new();
-    START.call_once(|| {
-        // SAFETY: inicializa Media Foundation una sola vez.
-        unsafe {
-            let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-        }
-    });
-}
 
 fn hr(e: windows::core::Error) -> i32 {
     e.code().0

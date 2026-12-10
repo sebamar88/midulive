@@ -2,7 +2,7 @@
 //! BGRA. El Source Reader convierte lo que dé la cámara (YUY2, NV12, MJPEG…) a RGB32.
 
 use super::cv::PixelBuffer;
-use super::video::start_media_foundation;
+use super::video::{init_com, start_media_foundation};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Media::MediaFoundation::{
@@ -119,6 +119,7 @@ impl CameraSession {
         let thread = std::thread::Builder::new()
             .name("midulive-camera".into())
             .spawn(move || {
+                init_com();
                 let (reader, source) = opened.parts();
                 read_loop(reader, &flag, &on_frame);
                 // SAFETY: el hilo ya no usa la fuente.
